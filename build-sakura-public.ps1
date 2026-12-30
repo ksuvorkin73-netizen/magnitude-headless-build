@@ -155,8 +155,12 @@ foreach ($p in $patches.Keys) {
     git -C $src apply --index --check -- $patch
     git -C $src apply --index -- $patch
 }
-function Assert-PatchedTree([string]$Root,[Collections.Generic.HashSet[string]]$Expected,[ValidateSet('port','header-fix')][string]$Phase) {
-    $expectedTree=if ($Phase -eq 'port') {'f53d2e339b1353c025cde2e5381c1a32bff464d7'} else {'a041c7c74a0b4232e0f898ed26c1c1a9dadd8865'}
+function Assert-PatchedTree([string]$Root,[Collections.Generic.HashSet[string]]$Expected,[ValidateSet('port','header-fix','sentinel-fix')][string]$Phase) {
+    $expectedTree=switch ($Phase) {
+        'port' { 'f53d2e339b1353c025cde2e5381c1a32bff464d7' }
+        'header-fix' { 'a041c7c74a0b4232e0f898ed26c1c1a9dadd8865' }
+        'sentinel-fix' { '571bed4d1dad589f338e05f8182af652682ec43f' }
+    }
     [string[]]$changed=@(git -C $Root diff --cached --name-only --no-renames)
     if ($Expected.Count -ne 43 -or $changed.Count -ne 43 -or -not $Expected.SetEquals($changed)) { throw 'Unexpected patched net path set' }
     [Array]::Sort($changed,[StringComparer]::Ordinal)
@@ -194,7 +198,34 @@ if ((Get-FileHash -LiteralPath $testPatch -Algorithm SHA256).Hash.ToLowerInvaria
 git -C $src apply --index --check -- $testPatch
 git -C $src apply --index -- $testPatch
 if ((git -C $src rev-parse ':tests/test-backend-ops.cpp').Trim() -cne 'cf212a317cfe42a439b322aa1dad18f035a81dc5' -or (Get-FileHash -LiteralPath $testSource -Algorithm SHA256).Hash.ToLowerInvariant() -cne '7b675bed587ded937b983b835c9812f486b404f2fb67d0a66c427c047b73bc62') { throw 'Patched test source mismatch after header fix' }
-$patchedTree=Assert-PatchedTree $src $changedExpected 'header-fix'
+$headerTree=Assert-PatchedTree $src $changedExpected 'header-fix'
+# Test fixture only: custom initializer omitted the harness's named F32 canaries.
+if ((git -C $src rev-parse ':tests/test-backend-ops.cpp').Trim() -cne 'cf212a317cfe42a439b322aa1dad18f035a81dc5' -or (Get-FileHash -LiteralPath $testSource -Algorithm SHA256).Hash.ToLowerInvariant() -cne '7b675bed587ded937b983b835c9812f486b404f2fb67d0a66c427c047b73bc62') { throw 'Patched test source mismatch before sentinel fix' }
+$sentinelPatch=Join-Path $env:RUNNER_TEMP 'sakura-test-sentinel-init.diff'
+if (Test-Path -LiteralPath $sentinelPatch) { throw 'Expected fresh sentinel-patch path' }
+$sentinelPatchText=@'
+--- a/tests/test-backend-ops.cpp
++++ b/tests/test-backend-ops.cpp
+@@ -7121,6 +7121,12 @@
+     }
+ 
+     void initialize_tensors(ggml_context * ctx) override {
++        // The harness checks these F32 canaries as graph nodes, so initialize only its sentinels.
++        for (ggml_tensor * t = ggml_get_first_tensor(ctx); t != nullptr; t = ggml_get_next_tensor(ctx, t)) {
++            if (std::find(sentinels.begin(), sentinels.end(), t) != sentinels.end()) {
++                init_tensor_uniform(t);
++            }
++        }
+         std::mt19937 rng(1234);
+         for (const char * name : {"data", "codebook"}) {
+             ggml_tensor * t = ggml_get_tensor(ctx, name);
+'@
+[IO.File]::WriteAllText($sentinelPatch,$sentinelPatchText.Replace("`r`n","`n")+"`n",[Text.UTF8Encoding]::new($false))
+if ((Get-FileHash -LiteralPath $sentinelPatch -Algorithm SHA256).Hash.ToLowerInvariant() -cne 'f464513e850c7c57a1aaa208a735599bc14c98a66909493821b5b2a08ac7ad21') { throw 'Sentinel fixture patch mismatch' }
+git -C $src apply --index --check -- $sentinelPatch
+git -C $src apply --index -- $sentinelPatch
+if ((git -C $src rev-parse ':tests/test-backend-ops.cpp').Trim() -cne 'c07cda6590ea953ee61f3ffad856d66d43aef91b' -or (Get-FileHash -LiteralPath $testSource -Algorithm SHA256).Hash.ToLowerInvariant() -cne '0e414d0322d3c653bd8bba4b9a4b4bd55c7c8b3ec943fd7841cbeb83fa1dda7b') { throw 'Patched test source mismatch after sentinel fix' }
+$patchedTree=Assert-PatchedTree $src $changedExpected 'sentinel-fix'
 Assert-Capacity 5 'before configure'
 $vswhere=Join-Path ([Environment]::GetEnvironmentVariable('ProgramFiles(x86)')) 'Microsoft Visual Studio/Installer/vswhere.exe'
 $vs=(& $vswhere -latest -products '*' -requires Microsoft.VisualStudio.Component.VC.Tools.x86.x64 -property installationPath | Select-Object -First 1)
@@ -218,7 +249,7 @@ $vcOutput -split '\r?\n' | ForEach-Object {
 foreach ($cmd in @('cl.exe','link.exe','dumpbin.exe','cmake','ninja')) { Get-Command $cmd -ErrorAction Stop | Out-Null }
 if (-not $env:WindowsSdkDir -or -not (Test-Path -LiteralPath $env:WindowsSdkDir)) { throw 'Windows SDK absent' }
 New-Item -ItemType Directory -Path $out | Out-Null
-@("upstream=$upstream","port=$port","port_tree=$portTree","patched_tree=$patchedTree","test_header_patch_sha256=d82874d497091a07ed400e7ff1401f0e3e7258f64b3ec897b08ffa139bdc1b5c","recipe=$env:GITHUB_SHA","run=$env:GITHUB_RUN_ID","image=$env:ImageOS $env:ImageVersion","MSVC=$env:VCToolsVersion","WindowsSDK=$env:WindowsSDKVersion","vcpkgRegistry=$vcpkgCommit","vcpkgExecutableSHA256=$((Get-FileHash -LiteralPath $vcpkgTool).Hash)","vcpkgTool=$vcpkgVersion","glslcSHA256=$((Get-FileHash -LiteralPath $glslc).Hash)","vulkanImportLibSHA256=$((Get-FileHash -LiteralPath $vkLib).Hash)","runnerVulkanLoaderSHA256=$((Get-FileHash -LiteralPath $vkLoader).Hash)") | Set-Content -LiteralPath (Join-Path $out 'provenance.txt') -Encoding utf8
+@("upstream=$upstream","port=$port","port_tree=$portTree","header_tree=$headerTree","patched_tree=$patchedTree","test_header_patch_sha256=d82874d497091a07ed400e7ff1401f0e3e7258f64b3ec897b08ffa139bdc1b5c","test_sentinel_patch_sha256=f464513e850c7c57a1aaa208a735599bc14c98a66909493821b5b2a08ac7ad21","recipe=$env:GITHUB_SHA","run=$env:GITHUB_RUN_ID","image=$env:ImageOS $env:ImageVersion","MSVC=$env:VCToolsVersion","WindowsSDK=$env:WindowsSDKVersion","vcpkgRegistry=$vcpkgCommit","vcpkgExecutableSHA256=$((Get-FileHash -LiteralPath $vcpkgTool).Hash)","vcpkgTool=$vcpkgVersion","glslcSHA256=$((Get-FileHash -LiteralPath $glslc).Hash)","vulkanImportLibSHA256=$((Get-FileHash -LiteralPath $vkLib).Hash)","runnerVulkanLoaderSHA256=$((Get-FileHash -LiteralPath $vkLoader).Hash)") | Set-Content -LiteralPath (Join-Path $out 'provenance.txt') -Encoding utf8
 $vcpkgPlan | Set-Content -LiteralPath (Join-Path $out 'vcpkg-plan.txt') -Encoding utf8
 $vcpkgList | Set-Content -LiteralPath (Join-Path $out 'vcpkg-versions.txt') -Encoding utf8
 cmake --version | Add-Content -LiteralPath (Join-Path $out 'provenance.txt')
@@ -235,8 +266,15 @@ foreach ($f in @($server,$tests)) { if (-not (Test-Path -LiteralPath $f -PathTyp
 # Freshly compiled CPU-only synthetic operator test; no model, server, GPU, external request or user data.
 & $tests test -b CPU -o MUL_MAT_ID_TB -p 'n_mats=2([,)]|$)' 2>&1 | Tee-Object -FilePath (Join-Path $out 'cpu-op-test.txt')
 if ($LASTEXITCODE -ne 0) { throw 'Synthetic packed operator test failed' }
-if (-not (Select-String -LiteralPath (Join-Path $out 'cpu-op-test.txt') -Pattern 'MUL_MAT_ID_TB.*OK' -Quiet)) { throw 'No positive packed CPU operator smoke result' }
-$finalTree=Assert-PatchedTree $src $changedExpected 'header-fix'
+$smokeLines=@(Get-Content -LiteralPath (Join-Path $out 'cpu-op-test.txt'))
+foreach ($rate in 4..8) {
+    $label=[regex]::Escape("MUL_MAT_ID_TB(n_mats=2,n_used=2,b=1,m=64,n=1,k=576,rate=$rate,situ=0):")
+    $marker='^\s*'+$label+'\s*(?:\x1b\[[0-9;]*m)*OK(?:\x1b\[[0-9;]*m)*\s*$'
+    $rateMatches=@($smokeLines|Where-Object { $_ -cmatch $marker })
+    if ($rateMatches.Count -ne 1) { throw "Missing or duplicate positive packed CPU smoke result for rate $rate" }
+}
+if (@($smokeLines|Where-Object { $_ -cmatch '^\s*5/5 tests passed\s*$' }).Count -ne 1) { throw 'Missing exact 5/5 packed CPU smoke summary' }
+$finalTree=Assert-PatchedTree $src $changedExpected 'sentinel-fix'
 if ($finalTree -cne $patchedTree) { throw 'Patched tree changed during build' }
 @("post_build_tree=$finalTree",'patched_paths=43','patched_path_list_sha256=c0c67020994d2ba3601ae1fbc4a82e4d0295feb3a6964b8cf70f2b98949cab7c') | Add-Content -LiteralPath (Join-Path $out 'provenance.txt')
 $deps=@(dumpbin /DEPENDENTS $server)
