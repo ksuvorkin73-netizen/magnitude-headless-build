@@ -155,7 +155,8 @@ foreach ($p in $patches.Keys) {
     git -C $src apply --index --check -- $patch
     git -C $src apply --index -- $patch
 }
-function Assert-PatchedTree([string]$Root,[Collections.Generic.HashSet[string]]$Expected) {
+function Assert-PatchedTree([string]$Root,[Collections.Generic.HashSet[string]]$Expected,[ValidateSet('port','header-fix')][string]$Phase) {
+    $expectedTree=if ($Phase -eq 'port') {'f53d2e339b1353c025cde2e5381c1a32bff464d7'} else {'a041c7c74a0b4232e0f898ed26c1c1a9dadd8865'}
     [string[]]$changed=@(git -C $Root diff --cached --name-only --no-renames)
     if ($Expected.Count -ne 43 -or $changed.Count -ne 43 -or -not $Expected.SetEquals($changed)) { throw 'Unexpected patched net path set' }
     [Array]::Sort($changed,[StringComparer]::Ordinal)
@@ -163,11 +164,37 @@ function Assert-PatchedTree([string]$Root,[Collections.Generic.HashSet[string]]$
     $listHash=[Convert]::ToHexString([Security.Cryptography.SHA256]::HashData($listBytes)).ToLowerInvariant()
     if ($listHash -cne 'c0c67020994d2ba3601ae1fbc4a82e4d0295feb3a6964b8cf70f2b98949cab7c') { throw 'Pinned patched path list mismatch' }
     $tree=(git -C $Root write-tree).Trim()
-    if ($tree -cne 'f53d2e339b1353c025cde2e5381c1a32bff464d7') { throw 'Pinned final patched tree mismatch' }
+    if ($tree -cne $expectedTree) { throw 'Pinned patched tree mismatch' }
     if (@(git -C $Root diff --name-only --no-renames).Count -ne 0 -or @(git -C $Root ls-files --others).Count -ne 0) { throw 'Patched source worktree changed outside staged tree' }
     return $tree
 }
-$patchedTree=Assert-PatchedTree $src $changedExpected
+$portTree=Assert-PatchedTree $src $changedExpected 'port'
+# Local portability fix to test TU only: MSVC needs the standard declarations explicitly.
+$testSource=Join-Path $src 'tests/test-backend-ops.cpp'
+if ((git -C $src rev-parse ':tests/test-backend-ops.cpp').Trim() -cne 'df013b63794afc5f3a57a706bdaaa3ba938cdade' -or (Get-FileHash -LiteralPath $testSource -Algorithm SHA256).Hash.ToLowerInvariant() -cne '0fa046b74d4c2044bb0cb8fc63b01fe7ccedb260a5c3a99ecee42c1b7f26485b') { throw 'Patched test source mismatch before header fix' }
+$testPatch=Join-Path $env:RUNNER_TEMP 'sakura-msvc-test-headers.diff'
+if (Test-Path -LiteralPath $testPatch) { throw 'Expected fresh test-patch path' }
+$patchText=@'
+--- a/tests/test-backend-ops.cpp
++++ b/tests/test-backend-ops.cpp
+@@ -33,8 +33,10 @@
+ #include <ctime>
+ #include <future>
+ #include <fstream>
++#include <map>
+ #include <memory>
+ #include <mutex>
++#include <numeric>
+ #include <random>
+ #include <regex>
+ #include <set>
+'@
+[IO.File]::WriteAllText($testPatch,$patchText.Replace("`r`n","`n")+"`n",[Text.UTF8Encoding]::new($false))
+if ((Get-FileHash -LiteralPath $testPatch -Algorithm SHA256).Hash.ToLowerInvariant() -cne 'd82874d497091a07ed400e7ff1401f0e3e7258f64b3ec897b08ffa139bdc1b5c') { throw 'Header fix patch mismatch' }
+git -C $src apply --index --check -- $testPatch
+git -C $src apply --index -- $testPatch
+if ((git -C $src rev-parse ':tests/test-backend-ops.cpp').Trim() -cne 'cf212a317cfe42a439b322aa1dad18f035a81dc5' -or (Get-FileHash -LiteralPath $testSource -Algorithm SHA256).Hash.ToLowerInvariant() -cne '7b675bed587ded937b983b835c9812f486b404f2fb67d0a66c427c047b73bc62') { throw 'Patched test source mismatch after header fix' }
+$patchedTree=Assert-PatchedTree $src $changedExpected 'header-fix'
 Assert-Capacity 5 'before configure'
 $vswhere=Join-Path ([Environment]::GetEnvironmentVariable('ProgramFiles(x86)')) 'Microsoft Visual Studio/Installer/vswhere.exe'
 $vs=(& $vswhere -latest -products '*' -requires Microsoft.VisualStudio.Component.VC.Tools.x86.x64 -property installationPath | Select-Object -First 1)
@@ -191,7 +218,7 @@ $vcOutput -split '\r?\n' | ForEach-Object {
 foreach ($cmd in @('cl.exe','link.exe','dumpbin.exe','cmake','ninja')) { Get-Command $cmd -ErrorAction Stop | Out-Null }
 if (-not $env:WindowsSdkDir -or -not (Test-Path -LiteralPath $env:WindowsSdkDir)) { throw 'Windows SDK absent' }
 New-Item -ItemType Directory -Path $out | Out-Null
-@("upstream=$upstream","port=$port","patched_tree=$patchedTree","recipe=$env:GITHUB_SHA","run=$env:GITHUB_RUN_ID","image=$env:ImageOS $env:ImageVersion","MSVC=$env:VCToolsVersion","WindowsSDK=$env:WindowsSDKVersion","vcpkgRegistry=$vcpkgCommit","vcpkgExecutableSHA256=$((Get-FileHash -LiteralPath $vcpkgTool).Hash)","vcpkgTool=$vcpkgVersion","glslcSHA256=$((Get-FileHash -LiteralPath $glslc).Hash)","vulkanImportLibSHA256=$((Get-FileHash -LiteralPath $vkLib).Hash)","runnerVulkanLoaderSHA256=$((Get-FileHash -LiteralPath $vkLoader).Hash)") | Set-Content -LiteralPath (Join-Path $out 'provenance.txt') -Encoding utf8
+@("upstream=$upstream","port=$port","port_tree=$portTree","patched_tree=$patchedTree","test_header_patch_sha256=d82874d497091a07ed400e7ff1401f0e3e7258f64b3ec897b08ffa139bdc1b5c","recipe=$env:GITHUB_SHA","run=$env:GITHUB_RUN_ID","image=$env:ImageOS $env:ImageVersion","MSVC=$env:VCToolsVersion","WindowsSDK=$env:WindowsSDKVersion","vcpkgRegistry=$vcpkgCommit","vcpkgExecutableSHA256=$((Get-FileHash -LiteralPath $vcpkgTool).Hash)","vcpkgTool=$vcpkgVersion","glslcSHA256=$((Get-FileHash -LiteralPath $glslc).Hash)","vulkanImportLibSHA256=$((Get-FileHash -LiteralPath $vkLib).Hash)","runnerVulkanLoaderSHA256=$((Get-FileHash -LiteralPath $vkLoader).Hash)") | Set-Content -LiteralPath (Join-Path $out 'provenance.txt') -Encoding utf8
 $vcpkgPlan | Set-Content -LiteralPath (Join-Path $out 'vcpkg-plan.txt') -Encoding utf8
 $vcpkgList | Set-Content -LiteralPath (Join-Path $out 'vcpkg-versions.txt') -Encoding utf8
 cmake --version | Add-Content -LiteralPath (Join-Path $out 'provenance.txt')
@@ -209,7 +236,7 @@ foreach ($f in @($server,$tests)) { if (-not (Test-Path -LiteralPath $f -PathTyp
 & $tests test -b CPU -o MUL_MAT_ID_TB -p 'n_mats=2([,)]|$)' 2>&1 | Tee-Object -FilePath (Join-Path $out 'cpu-op-test.txt')
 if ($LASTEXITCODE -ne 0) { throw 'Synthetic packed operator test failed' }
 if (-not (Select-String -LiteralPath (Join-Path $out 'cpu-op-test.txt') -Pattern 'MUL_MAT_ID_TB.*OK' -Quiet)) { throw 'No positive packed CPU operator smoke result' }
-$finalTree=Assert-PatchedTree $src $changedExpected
+$finalTree=Assert-PatchedTree $src $changedExpected 'header-fix'
 if ($finalTree -cne $patchedTree) { throw 'Patched tree changed during build' }
 @("post_build_tree=$finalTree",'patched_paths=43','patched_path_list_sha256=c0c67020994d2ba3601ae1fbc4a82e4d0295feb3a6964b8cf70f2b98949cab7c') | Add-Content -LiteralPath (Join-Path $out 'provenance.txt')
 $deps=@(dumpbin /DEPENDENTS $server)
