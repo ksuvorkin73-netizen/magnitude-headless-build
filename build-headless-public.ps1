@@ -47,8 +47,21 @@ $vswhere=Join-Path ${env:ProgramFiles(x86)} 'Microsoft Visual Studio/Installer/v
 $vs=(& $vswhere -latest -products '*' -requires Microsoft.VisualStudio.Component.VC.Tools.x86.x64 -property installationPath | Select-Object -First 1)
 if (-not $vs) { throw 'MSVC x64 tools absent' }
 $vcvars=Join-Path $vs 'VC/Auxiliary/Build/vcvars64.bat'
-cmd.exe /d /s /c ('""'+$vcvars+'" && set"') | ForEach-Object {
-    if ($_ -match '^([^=]+)=(.*)$') { [Environment]::SetEnvironmentVariable($Matches[1],$Matches[2],'Process') }
+# Pass cmd's command line directly; PowerShell native argument quoting differs by version.
+$vcStart=[Diagnostics.ProcessStartInfo]::new()
+$vcStart.FileName=Join-Path $env:SystemRoot 'System32/cmd.exe'
+$vcStart.Arguments='/d /s /c ""%MAGNITUDE_VCVARS64%" && set"'
+$vcStart.Environment['MAGNITUDE_VCVARS64']=$vcvars
+$vcStart.UseShellExecute=$false
+$vcStart.RedirectStandardOutput=$true
+$vcProcess=[Diagnostics.Process]::Start($vcStart)
+try {
+    $vcOutput=$vcProcess.StandardOutput.ReadToEnd()
+    $vcProcess.WaitForExit()
+    if ($vcProcess.ExitCode -ne 0) { throw "vcvars64 failed (exit $($vcProcess.ExitCode))" }
+} finally { $vcProcess.Dispose() }
+$vcOutput -split '\r?\n' | ForEach-Object {
+    if ($_ -match '^([^=]+)=(.*)$' -and $Matches[1] -ne 'MAGNITUDE_VCVARS64') { [Environment]::SetEnvironmentVariable($Matches[1],$Matches[2],'Process') }
 }
 foreach ($cmd in @('cl.exe','link.exe','dumpbin.exe','cmake','ninja','rustup')) { Get-Command $cmd -ErrorAction Stop | Out-Null }
 if (-not $env:WindowsSdkDir -or -not (Test-Path -LiteralPath $env:WindowsSdkDir)) { throw 'Windows SDK absent' }
