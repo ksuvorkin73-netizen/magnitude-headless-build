@@ -1,16 +1,7 @@
 {
   "name": "Reviewed Sakura packed Vulkan build (manual only)",
   "on": {
-    "workflow_dispatch": {
-      "inputs": {
-        "approved_sdk_license": {
-          "description": "Owner explicitly approved LunarG SDK 1.4.370.0 license installation on this disposable hosted runner only",
-          "required": true,
-          "type": "boolean",
-          "default": false
-        }
-      }
-    }
+    "workflow_dispatch": {}
   },
   "permissions": {
     "contents": "read"
@@ -19,15 +10,12 @@
     "build": {
       "if": "${{ github.event.repository.private == false }}",
       "runs-on": "windows-2022",
-      "timeout-minutes": 50,
+      "timeout-minutes": 90,
       "steps": [
         {
           "name": "Fetch public recipe at exact dispatch commit",
           "shell": "pwsh",
-          "env": {
-            "SDK_LICENSE_APPROVED": "${{ inputs.approved_sdk_license }}"
-          },
-          "run": "$ErrorActionPreference='Stop'\n$PSNativeCommandUseErrorActionPreference=$true\n$dst=Join-Path $env:RUNNER_TEMP 'sakura-build-recipe'\nif (Test-Path -LiteralPath $dst) { throw 'Expected fresh recipe path' }\ngit -c core.autocrlf=false clone --no-checkout --depth 1 \"https://github.com/$env:GITHUB_REPOSITORY.git\" $dst\ngit -C $dst fetch --depth 1 origin $env:GITHUB_SHA\ngit -C $dst -c core.autocrlf=false checkout --detach $env:GITHUB_SHA\nif ((git -C $dst rev-parse HEAD).Trim() -ne $env:GITHUB_SHA) { throw 'Recipe commit mismatch' }\n& (Join-Path $dst 'build-sakura-public.ps1') -ApprovedSdkLicense:($env:SDK_LICENSE_APPROVED -eq 'true')\n"
+          "run": "$ErrorActionPreference='Stop'\n$PSNativeCommandUseErrorActionPreference=$true\n$dst=Join-Path $env:RUNNER_TEMP 'sakura-build-recipe'\nif (Test-Path -LiteralPath $dst) { throw 'Expected fresh recipe path' }\ngit -c core.autocrlf=false clone --no-checkout --depth 1 \"https://github.com/$env:GITHUB_REPOSITORY.git\" $dst\ngit -C $dst fetch --depth 1 origin $env:GITHUB_SHA\ngit -C $dst -c core.autocrlf=false checkout --detach $env:GITHUB_SHA\nif ((git -C $dst rev-parse HEAD).Trim() -ne $env:GITHUB_SHA) { throw 'Recipe commit mismatch' }\n& (Join-Path $dst 'build-sakura-public.ps1')\n"
         },
         {
           "name": "Upload compiled evidence only",

@@ -1,12 +1,11 @@
-param([switch]$ApprovedSdkLicense)
+param()
 Set-StrictMode -Version Latest
 $ErrorActionPreference='Stop'
 $PSNativeCommandUseErrorActionPreference=$true
 if ($env:GITHUB_ACTIONS -ne 'true' -or $env:RUNNER_ENVIRONMENT -ne 'github-hosted' -or $env:RUNNER_OS -ne 'Windows') { throw 'Hosted Windows Actions only; never run on target host' }
 $upstream='1579b02545274244eb159d204218d8dfab37baf0'
 $port='82695989d15dcdacbbb5affe2db4de67a5612c1f'
-$sdkVersion='1.4.370.0'
-$sdkSha='05b984f7279c82b5e4cee9db326ade1f759230fa07a37f5f1f486f158f3a4102'
+$vcpkgCommit='d07e37a8b507a250a09696253b41e1a82df0240e'
 $patches=[ordered]@{
     'patches/llama.cpp-neutrino2.patch'='805421839839b922ebeca39f23c8af2594d54c4e'
     'patches/opt-1-merged-ops.patch'='27236f12403cad4f9ed4f73b02b60b78094fd1c6'
@@ -61,31 +60,79 @@ $patchRoot=Join-Path $env:RUNNER_TEMP 'sakura-port-source'
 $build=Join-Path $env:RUNNER_TEMP 'sakura-vulkan-build'
 $out=Join-Path $env:RUNNER_TEMP 'sakura-vulkan-evidence'
 if ((Test-Path -LiteralPath $build) -or (Test-Path -LiteralPath $out)) { throw 'Expected fresh build/evidence paths' }
-# Prefer the exact preinstalled SDK. Do not fetch/install it unless its license was expressly approved.
-$sdk=Join-Path ($env:SystemDrive+'\') "VulkanSDK/$sdkVersion"
-if (-not (Test-Path -LiteralPath (Join-Path $sdk 'Bin/glslc.exe'))) {
-    if (-not $ApprovedSdkLicense) { throw 'Exact Vulkan SDK absent; explicit SDK license approval required before installation on hosted runner' }
-    $installer=Join-Path $env:RUNNER_TEMP "vulkansdk-windows-X64-$sdkVersion.exe"
-    if (Test-Path -LiteralPath $installer) { throw 'Expected fresh SDK download path' }
-    curl.exe --fail --show-error --silent --proto '=https' --proto-redir '=https' --max-redirs 0 --max-time 300 --max-filesize 300000000 --output $installer "https://sdk.lunarg.com/sdk/download/$sdkVersion/windows/vulkan_sdk.exe"
-    if ((Get-FileHash -LiteralPath $installer -Algorithm SHA256).Hash.ToLowerInvariant() -ne $sdkSha) { throw 'SDK installer hash mismatch' }
-    $sig=Get-AuthenticodeSignature -LiteralPath $installer
-    if ($sig.Status -ne 'Valid' -or -not $sig.SignerCertificate -or $sig.SignerCertificate.Subject -notmatch '\bLunarG\b') { throw 'SDK publisher signature not verified' }
-    $psi=[Diagnostics.ProcessStartInfo]::new()
-    $psi.FileName=$installer
-    $psi.Arguments='--root "'+$sdk+'" --accept-licenses --default-answer --confirm-command install'
-    $psi.UseShellExecute=$false
-    $psi.CreateNoWindow=$true
-    $proc=[Diagnostics.Process]::Start($psi)
-    try { if (-not $proc.WaitForExit(600000)) { throw 'SDK install timed out; discard hosted runner' }; if ($proc.ExitCode -ne 0) { throw "SDK install failed: $($proc.ExitCode)" } } finally { $proc.Dispose() }
+# Source-only open-source Vulkan toolchain on disposable hosted runner.
+# Use the trusted runner's existing vcpkg executable, exact public registry tree, no SDK installer.
+if (-not $env:VCPKG_INSTALLATION_ROOT) { throw 'Preinstalled vcpkg root unavailable' }
+$vcpkgTool=Join-Path $env:VCPKG_INSTALLATION_ROOT 'vcpkg.exe'
+if (-not (Test-Path -LiteralPath $vcpkgTool -PathType Leaf)) { throw 'Preinstalled vcpkg binary absent' }
+$vcpkgRoot=Join-Path $env:RUNNER_TEMP 'sakura-vcpkg-registry'
+Fetch-Exact $vcpkgRoot 'https://github.com/microsoft/vcpkg.git' $vcpkgCommit
+$vcpkgPins=@{
+    'ports/shaderc/vcpkg.json'='c91a3ec94f5a57ff7257301fe2ed6a39abfd9cee'
+    'ports/shaderc/portfile.cmake'='2eca9b5eb2752aa84b4086927e34676202f3df19'
+    'ports/glslang/vcpkg.json'='9a71cb423f21f73d579e25329ea5aa4dd314e6c0'
+    'ports/glslang/portfile.cmake'='b0a8ce4010454b178bdd9524dd21faaa63338a5d'
+    'ports/spirv-tools/vcpkg.json'='2cbb643e5bdc11442c51c7c73f42e766eaba6cbb'
+    'ports/spirv-tools/portfile.cmake'='63ddb65c21215d58d780b3efe935f8dd57e0537b'
+    'ports/spirv-headers/vcpkg.json'='138c0d0681eb9830446402f2d8cf5309c3c31482'
+    'ports/spirv-headers/portfile.cmake'='8271fc7239529e7314045bdac5a3cab8f8db7924'
+    'ports/vulkan-headers/vcpkg.json'='0a8e2df63129b5b303c610870ecf9289d87b3d0f'
+    'ports/vulkan-headers/portfile.cmake'='595c95e1bd5f811af59b446a1061f59637945b63'
+    'ports/vulkan-loader/vcpkg.json'='502276e04af4b320da4480297b946782c16f350d'
+    'ports/vulkan-loader/portfile.cmake'='a6b99696119902efb8a06569f46134171b6a30c8'
+    'ports/vcpkg-cmake/vcpkg.json'='6e1184261eb399261ce59441e7e269acab5c488e'
+    'ports/vcpkg-cmake/portfile.cmake'='0b7dd502017ef7ccffa2638e29f203fee7b3d964'
+    'ports/vcpkg-cmake-config/vcpkg.json'='d9c6b6dc1819f7a287f3d3cc03ab580ead8a2d01'
+    'ports/vcpkg-cmake-config/portfile.cmake'='fc3dbafd51847b5a4d427455c73a7f77527cd676'
+    'scripts/cmake/vcpkg_find_acquire_program(PYTHON3).cmake'='0bfbb2e7bc7a299da82dd0145a5330d430767a77'
+    'scripts/cmake/vcpkg_find_acquire_program(PKGCONFIG).cmake'='3a5ee045e17bf9126a05b67dbd8d5be37cbf31af'
+    'LICENSE.txt'='4d23e0e39b2531c41499e7b1c5ec0efffd15c6b6'
 }
-$env:VULKAN_SDK=$sdk
-$glslc=Join-Path $sdk 'Bin/glslc.exe'
-foreach ($f in @($glslc,(Join-Path $sdk 'Include/vulkan/vulkan.h'),(Join-Path $sdk 'Lib/vulkan-1.lib'))) { if (-not (Test-Path -LiteralPath $f -PathType Leaf)) { throw 'SDK component absent' } }
-$spirv=@(Get-ChildItem -LiteralPath $sdk -Recurse -File -Filter 'SPIRV-HeadersConfig.cmake')
-if ($spirv.Count -ne 1) { throw 'Exact SDK SPIRV-Headers CMake package absent/ambiguous' }
-$env:Path=(Join-Path $sdk 'Bin')+';'+$env:Path
-Assert-Capacity 6 'after SDK'
+foreach ($p in $vcpkgPins.Keys) { Assert-Blob $vcpkgRoot $p $vcpkgPins[$p] }
+$triplets=Join-Path $env:RUNNER_TEMP 'sakura-vcpkg-triplets'
+if (Test-Path -LiteralPath $triplets) { throw 'Expected fresh triplet path' }
+New-Item -ItemType Directory -Path $triplets | Out-Null
+@('set(VCPKG_TARGET_ARCHITECTURE x64)','set(VCPKG_CRT_LINKAGE dynamic)','set(VCPKG_LIBRARY_LINKAGE static)','set(VCPKG_BUILD_TYPE release)') | Set-Content -LiteralPath (Join-Path $triplets 'x64-sakura-release.cmake') -Encoding ascii
+# The loader port intentionally forces its own dynamic library; shaderc/glslang are static.
+$vcpkgArgs=@('install','shaderc','vulkan-headers','vulkan-loader','spirv-headers','--classic','--triplet=x64-sakura-release','--host-triplet=x64-windows',"--vcpkg-root=$vcpkgRoot","--overlay-triplets=$triplets",'--binarysource=clear','--clean-buildtrees-after-build','--clean-packages-after-build')
+$env:VCPKG_DISABLE_METRICS='1'
+$env:VCPKG_MAX_CONCURRENCY='2'
+$env:VCPKG_BINARY_SOURCES='clear'
+$env:X_VCPKG_ASSET_SOURCES='clear'
+Remove-Item Env:VCPKG_OVERLAY_PORTS,Env:VCPKG_OVERLAY_TRIPLETS,Env:VULKAN_SDK -ErrorAction SilentlyContinue
+$expectedVersions=@{
+    'shaderc:x64-sakura-release'='2026.2'
+    'glslang:x64-sakura-release'='16.7.0'
+    'spirv-tools:x64-sakura-release'='1.4.363.0'
+    'spirv-headers:x64-sakura-release'='1.4.363.0'
+    'vulkan-headers:x64-sakura-release'='1.4.363.0'
+    'vulkan-loader:x64-sakura-release'='1.4.363.0#1'
+    'vcpkg-cmake:x64-windows'='2026-11-09'
+    'vcpkg-cmake-config:x64-windows'='2026-07-21'
+}
+$vcpkgVersion=(& $vcpkgTool version | Out-String).Trim()
+$vcpkgPlan=@(& $vcpkgTool @vcpkgArgs --dry-run)
+$planned=@($vcpkgPlan|ForEach-Object { if ($_ -match '^\s*(?:\*\s*)?([a-z0-9-]+)(?:\[core\])?:([a-z0-9-]+)@') { ($Matches[1]+':'+$Matches[2]) } }|Sort-Object -Unique)
+if (@(Compare-Object @($expectedVersions.Keys|Sort-Object) $planned).Count -ne 0) { throw 'Unexpected vcpkg dependency plan; stop without compiling' }
+& $vcpkgTool @vcpkgArgs
+$vcpkgList=@(& $vcpkgTool list "--vcpkg-root=$vcpkgRoot")
+$actual=@{}
+foreach ($line in $vcpkgList) {
+    if ($line -match '^([a-z0-9-]+:[a-z0-9-]+)\s+([^\s]+)') { $actual[$Matches[1]]=$Matches[2] }
+}
+if (@(Compare-Object @($expectedVersions.Keys|Sort-Object) @($actual.Keys|Sort-Object)).Count -ne 0) { throw 'Unexpected installed dependency closure' }
+foreach ($key in $expectedVersions.Keys) { if ($actual[$key] -ne $expectedVersions[$key]) { throw "Dependency version mismatch: $key" } }
+$depsRoot=Join-Path $vcpkgRoot 'installed/x64-sakura-release'
+$glslc=Join-Path $depsRoot 'tools/shaderc/glslc.exe'
+$vkInclude=Join-Path $depsRoot 'include'
+$vkLib=Join-Path $depsRoot 'lib/vulkan-1.lib'
+$vkLoader=Join-Path $depsRoot 'bin/vulkan-1.dll'
+foreach ($f in @($glslc,(Join-Path $vkInclude 'vulkan/vulkan.h'),$vkLib,$vkLoader)) { if (-not (Test-Path -LiteralPath $f -PathType Leaf)) { throw "Required open source toolchain file absent: $f" } }
+$spirv=@(Get-ChildItem -LiteralPath (Join-Path $depsRoot 'share/spirv-headers') -File | Where-Object Name -In @('SPIRV-HeadersConfig.cmake','spirv-headers-config.cmake'))
+if ($spirv.Count -ne 1) { throw 'Exact SPIRV-Headers CMake package absent/ambiguous' }
+# Runner-only loader path: never redistribute the DLL or alter Claw's driver/loader.
+$env:Path=(Join-Path $depsRoot 'bin')+';'+(Join-Path $depsRoot 'tools/shaderc')+';'+$env:Path
+Assert-Capacity 6 'after open-source Vulkan dependencies'
 Fetch-Exact $src 'https://github.com/ggml-org/llama.cpp.git' $upstream
 Fetch-Exact $patchRoot 'https://github.com/danslo/neutrino2-vulkan.git' $port
 foreach ($p in $upstreamPins.Keys) { Assert-Blob $src $p $upstreamPins[$p] }
@@ -131,12 +178,14 @@ $vcOutput -split '\r?\n' | ForEach-Object {
 foreach ($cmd in @('cl.exe','link.exe','dumpbin.exe','cmake','ninja')) { Get-Command $cmd -ErrorAction Stop | Out-Null }
 if (-not $env:WindowsSdkDir -or -not (Test-Path -LiteralPath $env:WindowsSdkDir)) { throw 'Windows SDK absent' }
 New-Item -ItemType Directory -Path $out | Out-Null
-@("upstream=$upstream","port=$port","patched_tree=$patchedTree","recipe=$env:GITHUB_SHA","run=$env:GITHUB_RUN_ID","image=$env:ImageOS $env:ImageVersion","MSVC=$env:VCToolsVersion","WindowsSDK=$env:WindowsSDKVersion","VulkanSDK=$sdkVersion","VulkanSDKInstallerSHA256=$sdkSha","glslcSHA256=$((Get-FileHash -LiteralPath $glslc).Hash)") | Set-Content -LiteralPath (Join-Path $out 'provenance.txt') -Encoding utf8
+@("upstream=$upstream","port=$port","patched_tree=$patchedTree","recipe=$env:GITHUB_SHA","run=$env:GITHUB_RUN_ID","image=$env:ImageOS $env:ImageVersion","MSVC=$env:VCToolsVersion","WindowsSDK=$env:WindowsSDKVersion","vcpkgRegistry=$vcpkgCommit","vcpkgExecutableSHA256=$((Get-FileHash -LiteralPath $vcpkgTool).Hash)","vcpkgTool=$vcpkgVersion","glslcSHA256=$((Get-FileHash -LiteralPath $glslc).Hash)","vulkanImportLibSHA256=$((Get-FileHash -LiteralPath $vkLib).Hash)","runnerVulkanLoaderSHA256=$((Get-FileHash -LiteralPath $vkLoader).Hash)") | Set-Content -LiteralPath (Join-Path $out 'provenance.txt') -Encoding utf8
+$vcpkgPlan | Set-Content -LiteralPath (Join-Path $out 'vcpkg-plan.txt') -Encoding utf8
+$vcpkgList | Set-Content -LiteralPath (Join-Path $out 'vcpkg-versions.txt') -Encoding utf8
 cmake --version | Add-Content -LiteralPath (Join-Path $out 'provenance.txt')
 ninja --version | Add-Content -LiteralPath (Join-Path $out 'provenance.txt')
 & $glslc --version | Add-Content -LiteralPath (Join-Path $out 'provenance.txt')
 $env:CMAKE_BUILD_PARALLEL_LEVEL='2'
-$flags=@('-G','Ninja','-DCMAKE_BUILD_TYPE=Release','-DBUILD_SHARED_LIBS=OFF','-DGGML_BACKEND_DL=OFF','-DGGML_NATIVE=OFF','-DGGML_AVX=ON','-DGGML_AVX2=ON','-DGGML_FMA=ON','-DGGML_F16C=ON','-DGGML_AVX512=OFF','-DGGML_OPENMP=OFF','-DGGML_BLAS=OFF','-DGGML_VULKAN=ON','-DGGML_RPC=OFF','-DGGML_CCACHE=OFF','-DLLAMA_BUILD_COMMON=ON','-DLLAMA_BUILD_TOOLS=ON','-DLLAMA_BUILD_SERVER=ON','-DLLAMA_BUILD_TESTS=ON','-DLLAMA_BUILD_EXAMPLES=OFF','-DLLAMA_BUILD_APP=OFF','-DLLAMA_BUILD_UI=OFF','-DLLAMA_USE_PREBUILT_UI=OFF','-DLLAMA_CONNECT=OFF','-DLLAMA_OPENSSL=OFF','-DLLAMA_SUBPROCESS=OFF','-DLLAMA_LLGUIDANCE=OFF','-DFETCHCONTENT_FULLY_DISCONNECTED=ON',"-DSPIRV-Headers_DIR=$($spirv[0].Directory.FullName)")
+$flags=@('-G','Ninja','-DCMAKE_BUILD_TYPE=Release','-DBUILD_SHARED_LIBS=OFF','-DGGML_BACKEND_DL=OFF','-DGGML_NATIVE=OFF','-DGGML_AVX=ON','-DGGML_AVX2=ON','-DGGML_FMA=ON','-DGGML_F16C=ON','-DGGML_AVX512=OFF','-DGGML_OPENMP=OFF','-DGGML_BLAS=OFF','-DGGML_VULKAN=ON','-DGGML_RPC=OFF','-DGGML_CCACHE=OFF','-DLLAMA_BUILD_COMMON=ON','-DLLAMA_BUILD_TOOLS=ON','-DLLAMA_BUILD_SERVER=ON','-DLLAMA_BUILD_TESTS=ON','-DLLAMA_BUILD_EXAMPLES=OFF','-DLLAMA_BUILD_APP=OFF','-DLLAMA_BUILD_UI=OFF','-DLLAMA_USE_PREBUILT_UI=OFF','-DLLAMA_CONNECT=OFF','-DLLAMA_OPENSSL=OFF','-DLLAMA_SUBPROCESS=OFF','-DLLAMA_LLGUIDANCE=OFF','-DFETCHCONTENT_FULLY_DISCONNECTED=ON',"-DSPIRV-Headers_DIR=$($spirv[0].Directory.FullName)","-DVulkan_INCLUDE_DIR=$vkInclude","-DVulkan_LIBRARY=$vkLib","-DVulkan_GLSLC_EXECUTABLE=$glslc")
 $flags | Set-Content -LiteralPath (Join-Path $out 'build-flags.txt') -Encoding utf8
 cmake -S $src -B $build @flags
 cmake --build $build --config Release --parallel 2 --target llama-server test-backend-ops
@@ -155,12 +204,19 @@ $names=@($deps|ForEach-Object { if ($_ -match '^\s+([A-Za-z0-9._-]+\.dll)\s*$') 
 if ($names -notcontains 'vulkan-1.dll') { throw 'Expected Vulkan loader dependency absent' }
 foreach ($name in $names) {
     if ($name -match '^(api-ms-win-|ext-ms-win-)') { continue }
+    if ($name -eq 'vulkan-1.dll') { if (-not (Test-Path -LiteralPath $vkLoader -PathType Leaf)) { throw 'Runner source-built loader missing' }; continue }
     if (-not (Test-Path -LiteralPath (Join-Path $env:SystemRoot "System32/$name") -PathType Leaf)) { throw "Unresolved runtime dependency: $name" }
 }
 $names | Set-Content -LiteralPath (Join-Path $out 'runtime-dll-names.txt') -Encoding utf8
 Copy-Item -LiteralPath $server -Destination (Join-Path $out 'llama-server.exe')
 Copy-Item -LiteralPath (Join-Path $src 'LICENSE') -Destination (Join-Path $out 'LICENSE-llama.cpp.txt')
 Copy-Item -LiteralPath (Join-Path $patchRoot 'LICENSE') -Destination (Join-Path $out 'LICENSE-neutrino2-vulkan.txt')
+Copy-Item -LiteralPath (Join-Path $vcpkgRoot 'LICENSE.txt') -Destination (Join-Path $out 'LICENSE-vcpkg.txt')
+foreach ($pkg in @('shaderc','glslang','spirv-tools','spirv-headers','vulkan-headers','vulkan-loader')) {
+    $license=Join-Path $depsRoot "share/$pkg/copyright"
+    if (-not (Test-Path -LiteralPath $license -PathType Leaf)) { throw "Dependency license absent: $pkg" }
+    Copy-Item -LiteralPath $license -Destination (Join-Path $out "LICENSE-$pkg.txt")
+}
 # Preserve upstream vendored license files, but no SDK, runtime DLLs, model, source tree, build logs with user data or test executable.
 $licenseRoot=Join-Path $out 'upstream-licenses'
 New-Item -ItemType Directory -Path $licenseRoot | Out-Null
@@ -173,6 +229,6 @@ foreach ($p in @(git -C $src ls-files 'licenses/*' 'vendor/*/LICENSE*' 'vendor/*
         Copy-Item -LiteralPath $f -Destination $dst
     }
 }
-@('Unsigned source-built candidate; not an admitted DONNY engine.','Hosted standard CPU runner, no actual Vulkan device, Arc 140V, model, game, vision, voice, or latency result.','No vendor Ocak binary, no weights or model conversion; first native trial requires independent publisher/closure/owner admission and actual packed GPU op readback.','Vulkan loader and Windows/VC runtime dependencies must be verified on target; not bundled.','Source patch order matches pinned upstream flake; draft patch compiled but draft never used in this recipe/trial.') | Set-Content -LiteralPath (Join-Path $out 'LIMITS.txt') -Encoding utf8
+@('Unsigned source-built candidate; not an admitted DONNY engine.','Hosted standard CPU runner, no actual Vulkan device, Arc 140V, model, game, vision, voice, or latency result.','No SDK installer, no vendor Ocak binary, no weights or model conversion; first native trial requires independent publisher/closure/owner admission and actual packed GPU op readback.','Vulkan loader and Windows/VC runtime dependencies must be verified on target; not bundled.','Source patch order matches pinned upstream flake; draft patch compiled but draft never used in this recipe/trial.') | Set-Content -LiteralPath (Join-Path $out 'LIMITS.txt') -Encoding utf8
 $files=@(Get-ChildItem -LiteralPath $out -Recurse -File|Sort-Object FullName)
 $files|ForEach-Object { "$((Get-FileHash -LiteralPath $_.FullName -Algorithm SHA256).Hash.ToLowerInvariant())  $([IO.Path]::GetRelativePath($out,$_.FullName).Replace('\','/'))" }|Set-Content -LiteralPath (Join-Path $out 'SHA256SUMS.txt') -Encoding utf8
