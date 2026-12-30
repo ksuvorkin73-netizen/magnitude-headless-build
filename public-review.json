@@ -1,0 +1,45 @@
+{
+  "official_repo": "magnitudedev/magnitude",
+  "commit": "53a47b6bc15e792987bf7a11262d2a12187ce223",
+  "license": "Apache-2.0 workspace and root license; third-party dependencies separately",
+  "paths": {
+    "inference/engine/cli/src/main.rs": {
+      "git_blob": "0d68f468e9299596537f5cce1632733d3e53037c",
+      "before_sha256": "cb6467609922d716de8f9091928a5e2ee332ea3dc5e04008d9d0cc9c32a33c37",
+      "after_sha256": "6a78a1a51a7a37b3b3026ad347d6c7efb51ca2d60be2a0f986f5341fd3f0db6d"
+    },
+    "inference/engine/src/worker/mod.rs": {
+      "git_blob": "3141941eae6457ad955569bc333e90db5c33aed6",
+      "before_sha256": "386c2b0f2908d739c9249e5b8b0976c6182d9192e97666110ced14b866fbf484",
+      "after_sha256": "78a3c5399803d8eb923a4ac0adf895a95aa301b81478f307438213f943885dc0"
+    },
+    "inference/engine/src/worker/transport.rs": {
+      "git_blob": "ad2deccb96887363c1b106e3a7d0ed21665bdb9a",
+      "before_sha256": "0ff0329fa8b2299bcecf66a66c60d2bf49980b45d73cb255772e2edcd9e7fcae",
+      "after_sha256": "ad8b351ce5a1b1c845831a6d33d75a458cdf10c120cb13ffb7dc9ae7b88fa798"
+    }
+  },
+  "source_pins": {
+    "LICENSE": "334d9b89cc24d372ee771cdabb54f55fae574bad",
+    "inference/Cargo.toml": "957f7eeb8c4eca46b0ba51db2f2188c51b5ea167",
+    "inference/Cargo.lock": "6c28c54bd2ae4c6a949c33aa72600ed2b4b95e43",
+    "inference/rust-toolchain.toml": "3bf9477a0ab9a911fadaa7e27e1d546d8832dfc3",
+    "inference/engine/cli/Cargo.toml": "dd86c425d00a0b267d08d342263c4423a612195e",
+    "inference/engine/src/composition.rs": "21e33fbf7732cbcb0f2b6f425b97f5d546795a03",
+    "inference/engine/src/telemetry.rs": "69ab5e7b92d1e1169a85ddb6e39966f96c331936",
+    "inference/engine/src/worker/preparation.rs": "ed8d09b6e26e43efe4e0ff8cedcf7e1abde142f0",
+    "inference/service/utils/src/worker_ipc.rs": "b81003b9c3681653b00bf1fe6010a0cf0955f178",
+    "inference/service/utils/src/windows_process.rs": "0f5b54b3f4ce06264ae33e7cfcc6f0f7e993ed68",
+    "inference/engine/artifacts/src/package.rs": "9646a7b340f6f41a70a3f44ffe3120c7e4717cc3",
+    "inference/engine/artifacts/src/payload.rs": "276f9ea80bc0be3cc3a7b1ffd18576ed57bd3efb",
+    "inference/engine/executor/src/platform/selection.rs": "c0c12beaf52a63f0e0b846b8a36620536301adaa",
+    "inference/engine/state/src/codec.rs": "502f47e54322374e89cdf97008ac881106e2cee6",
+    "inference/seismic/backends/vulkan/Cargo.toml": "d92175537b32fc8d714b438acaacef0d642637fb",
+    "inference/seismic/runtime/Cargo.toml": "f0d04ef283984aee1e6b005a03a932ad060e7816",
+    "inference/engine/src/options.rs": "f8a1301e429891f439254202e209729fe05e88d8"
+  },
+  "forward_sha256": "d14bd04f8d8232be24bebb2a9e096a007a3c100701c67295a127440759eeab8f",
+  "source_tests": "Rust parser tests authored; not compiled/run; source static review and forward/reverse exact. Negative test for numerical profile before any file read added.",
+  "canonical_no_child_source": "load_prepared returns Preparation::Unshared/serve_defaults immediately when manifest.kernel_cache is None",
+  "early_io_guard": "defer numerical-profile path reads; explicit pilot rejects before any file open; Windows parent traversal/ADS rejected; Rust negative test authored, not run; static source order verified"
+}

@@ -1,0 +1,33 @@
+{
+  "name": "Reviewed headless Magnitude build (manual only)",
+  "on": {
+    "workflow_dispatch": {}
+  },
+  "permissions": {
+    "contents": "read"
+  },
+  "jobs": {
+    "build": {
+      "if": "${{ github.event.repository.private == false }}",
+      "runs-on": "windows-2022",
+      "timeout-minutes": 50,
+      "steps": [
+        {
+          "name": "Fetch public recipe at exact dispatch commit",
+          "shell": "pwsh",
+          "run": "$ErrorActionPreference = 'Stop'\n$PSNativeCommandUseErrorActionPreference = $true\n$dst = Join-Path $env:RUNNER_TEMP 'magnitude-recipe'\ngit -c core.autocrlf=false clone --no-checkout --depth 1 \"https://github.com/$env:GITHUB_REPOSITORY.git\" $dst\ngit -C $dst fetch --depth 1 origin $env:GITHUB_SHA\ngit -C $dst -c core.autocrlf=false checkout --detach $env:GITHUB_SHA\nif ((git -C $dst rev-parse HEAD).Trim() -ne $env:GITHUB_SHA) { throw 'Recipe commit mismatch' }\n& (Join-Path $dst 'build-headless-public.ps1') -Patch (Join-Path $dst 'forward.diff') -ReviewedManifest (Join-Path $dst 'public-review.json')"
+        },
+        {
+          "name": "Upload compiled evidence only",
+          "uses": "actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02",
+          "with": {
+            "name": "magnitude-headless-candidate-${{ github.run_id }}",
+            "path": "${{ runner.temp }}/magnitude-evidence/",
+            "if-no-files-found": "error",
+            "retention-days": 7
+          }
+        }
+      ]
+    }
+  }
+}

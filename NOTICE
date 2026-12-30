@@ -1,0 +1,7 @@
+# Headless Magnitude offline build recipe
+
+Public upstream: https://github.com/magnitudedev/magnitude at commit 53a47b6bc15e792987bf7a11262d2a12187ce223. Upstream license: Apache-2.0; the exact upstream LICENSE accompanies this derivative. No upstream NOTICE or NOTICE.md was present at that commit on the checked paths.
+
+This recipe modifies three upstream source files, as recorded in forward.diff and public-review.json. Changes: explicit optional vendor telemetry opt-out, bounded offline benchmark CLI validation and actual readiness readback, restricted Prepare-only worker role and inherited IPC requirement. Original copyright and license statements are retained in upstream files and the patch. This is a derivative source review, not a vendor release, and is not authorized to run on a target host without independent qualification. No model or private content is included. Third-party dependencies retain their respective licenses; review required before distributing a compiled artifact.
+
+Manual workflow only, Windows standard runner; source reviewed but not built/tested by the authors at publication time. No claim of performance or runtime isolation.

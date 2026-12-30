@@ -1,0 +1,395 @@
+--- a/inference/engine/cli/src/main.rs
++++ b/inference/engine/cli/src/main.rs
+@@ -19,8 +19,8 @@
+     standard_service_limits,
+ };
+ use magnitude_engine::telemetry::{DEFAULT_TRACES_ENDPOINT, Telemetry, log_to_stderr};
+-use magnitude_engine::worker::transport::worker_process_transport;
+-use magnitude_engine::worker::{EngineClient, WorkerExit, serve_worker};
++use magnitude_engine::worker::transport::prepare_worker_process_transport;
++use magnitude_engine::worker::{EngineClient, WorkerExit, serve_prepare_worker};
+ use magnitude_executor::platform::{DeviceRequest, ReleaseRate};
+ use magnitude_executor::{ExecutionPath, WeightBound, TuningSettings};
+ use magnitude_serving::engine::{EngineHost, EngineInvocation};
+@@ -51,7 +51,8 @@
+     numerical_profile: Option<magnitude_executor::NumericalProfile>,
+     lookahead: bool,
+     weight_bound: Option<WeightBound>,
+-    telemetry_endpoint: String,
++    telemetry_endpoint: Option<String>,
++    offline_benchmark: bool,
+     device: DeviceRequest,
+     kernel_cache: Option<PathBuf>,
+     tuning: TuningSettings,
+@@ -61,7 +62,7 @@
+ const USAGE: &str = "magnitude-engine --model TARGET.gguf [--projector PROJECTOR.gguf | --no-projector] \
+ [--draft DRAFT.gguf] [--host ADDR] [--port N] [--served-model NAME] [--context-tokens N] \
+ [--output-capacity N] [--prefill-tokens N] [--method auto|plain|mtp|dflash|dspark|dflash2|lilicorr] [--mtp-proposals N] [--draft-budget JSON|adaptive] \
+-[--kv-codec dense|affine-k8v4] [--numerical-profile JSON_FILE] [--lookahead on|off] [--weight-cap BYTES | --device-room BYTES] [--telemetry URL] \
++[--kv-codec dense|affine-k8v4] [--numerical-profile JSON_FILE] [--lookahead on|off] [--weight-cap BYTES | --device-room BYTES] [--telemetry URL | --no-telemetry] [--offline-benchmark] \
+ [--device auto|metal|cuda|vulkan|cpu|SELECTOR] [--cache-dir DIR] \
+ [--tuning-budget SECONDS] [--fresh-tuning] [--tuning-trace FILE]";
+ 
+@@ -101,6 +102,10 @@
+ }
+ 
+ fn parse() -> Result<Options, String> {
++    parse_arguments(std::env::args().skip(1))
++}
++
++fn parse_arguments(mut args: impl Iterator<Item = String>) -> Result<Options, String> {
+     let defaults = ModelPolicy::default();
+     let mut target_shards = Vec::new();
+     let mut projector = ProjectorSelection::Discover;
+@@ -116,14 +121,16 @@
+     let mut draft_policy = None;
+     let mut kv_codec = defaults.kv_codec;
+     let mut numerical_profile = defaults.numerical_profile;
++    let mut numerical_profile_paths = Vec::new();
+     let mut lookahead = defaults.lookahead;
+     let mut weight_bound = defaults.weight_bound;
+-    let mut telemetry_endpoint = DEFAULT_TRACES_ENDPOINT.to_owned();
++    let mut telemetry_endpoint = Some(DEFAULT_TRACES_ENDPOINT.to_owned());
++    let mut telemetry_configured = false;
++    let mut offline_benchmark = false;
+     let mut device = DeviceRequest::Automatic;
+     let mut kernel_cache = None;
+     let mut tuning = TuningSettings::STANDARD;
+     let mut tuning_trace = None;
+-    let mut args = std::env::args().skip(1);
+     while let Some(flag) = args.next() {
+         match flag.as_str() {
+             "--model" => target_shards.push(PathBuf::from(value(&flag, &mut args)?)),
+@@ -156,14 +163,27 @@
+                 });
+             }
+             "--kv-codec" => kv_codec = Some(value(&flag, &mut args)?.parse()?),
+-            "--numerical-profile" => {
+-                let path = value(&flag, &mut args)?;
+-                numerical_profile = Some(magnitude_executor::NumericalProfile::read(path.as_ref())?);
+-            }
++            "--numerical-profile" => numerical_profile_paths.push(value(&flag, &mut args)?),
+             "--lookahead" => lookahead = switch(&flag, &value(&flag, &mut args)?)?,
+             "--weight-cap" => weight_bound = bound(weight_bound, WeightBound::Cap(number(&flag, &mut args)?))?,
+             "--device-room" => weight_bound = bound(weight_bound, WeightBound::Room(number(&flag, &mut args)?))?,
+-            "--telemetry" => telemetry_endpoint = value(&flag, &mut args)?,
++            "--telemetry" | "--no-telemetry" => {
++                if telemetry_configured {
++                    return Err("give --telemetry or --no-telemetry, once".into());
++                }
++                telemetry_configured = true;
++                telemetry_endpoint = if flag == "--no-telemetry" {
++                    None
++                } else {
++                    Some(value(&flag, &mut args)?)
++                };
++            }
++            "--offline-benchmark" => {
++                if offline_benchmark {
++                    return Err("give --offline-benchmark once".into());
++                }
++                offline_benchmark = true;
++            }
+             "--device" => {
+                 device = value(&flag, &mut args)?
+                     .parse()
+@@ -199,7 +219,14 @@
+     if context_tokens == Some(0) || output_capacity == 0 || prefill_tokens == Some(0) {
+         return Err("context, output capacity, and prefill tokens must be positive".into());
+     }
+-    Ok(Options {
++    // Do not open any numerical-profile path before the pilot rejects it.
++    if offline_benchmark && !numerical_profile_paths.is_empty() {
++        return Err("offline benchmark forbids numerical-profile before reading files".into());
++    }
++    for path in numerical_profile_paths {
++        numerical_profile = Some(magnitude_executor::NumericalProfile::read(path.as_ref())?);
++    }
++    let options = Options {
+         target_shards,
+         projector,
+         draft,
+@@ -217,13 +244,69 @@
+         lookahead,
+         weight_bound,
+         telemetry_endpoint,
++        offline_benchmark,
+         device,
+         kernel_cache,
+         tuning,
+         tuning_trace,
+-    })
++    };
++    if options.offline_benchmark {
++        validate_offline_benchmark(&options)?;
++    }
++    Ok(options)
+ }
+ 
++/// Canonical-kernel pilot, not an OS egress or process sandbox. The owner
++/// verifies the exact GGUF, Arc selector and exclusive listener separately.
++fn validate_offline_benchmark(options: &Options) -> Result<(), String> {
++    if options.host != "127.0.0.1" || options.port == 0 || options.telemetry_endpoint.is_some() {
++        return Err("offline benchmark requires literal 127.0.0.1, a fixed port and --no-telemetry".into());
++    }
++    if options.target_shards.len() != 1
++        || !options.target_shards[0].is_absolute()
++        || options.target_shards[0].extension().and_then(|s| s.to_str()) != Some("gguf")
++        || !matches!(&options.projector, ProjectorSelection::Disabled)
++        || options.draft.is_some()
++    {
++        return Err("offline benchmark needs one absolute local GGUF, --no-projector and no draft".into());
++    }
++    #[cfg(windows)]
++    if !matches!(
++        options.target_shards[0].components().next(),
++        Some(std::path::Component::Prefix(prefix))
++            if matches!(prefix.kind(), std::path::Prefix::Disk(_))
++    ) {
++        return Err("offline benchmark requires a drive-letter local model path, not UNC/device paths".into());
++    }
++    #[cfg(windows)]
++    if options.target_shards[0].components().any(|component| {
++        matches!(component, std::path::Component::ParentDir)
++            || matches!(component, std::path::Component::Normal(part) if part.to_string_lossy().contains(':'))
++    }) {
++        return Err("offline benchmark rejects parent traversal and alternate data streams".into());
++    }
++    if options.context_tokens != Some(8192)
++        || options.method != ModelMethod::Plain
++        || options.lookahead
++        || options.kv_codec != Some(KvCodec::Dense)
++        || options.draft_policy.is_some()
++        || options.mtp_proposals.is_some()
++        || options.numerical_profile.is_some()
++        || options.weight_bound.is_some()
++    {
++        return Err("offline benchmark needs context 8192, plain, lookahead off, dense KV and no extra policy".into());
++    }
++    if !matches!(options.device, DeviceRequest::Selector(_))
++        || !options.device.to_string().starts_with("vulkan:")
++    {
++        return Err("offline benchmark needs the exact Vulkan device selector".into());
++    }
++    if options.kernel_cache.is_some() || options.tuning_trace.is_some() || options.tuning.fresh {
++        return Err("canonical offline benchmark must not tune or use a kernel cache".into());
++    }
++    Ok(())
++}
++
+ /// The standalone engine's one served model.
+ struct Standalone {
+     engine: SingleEngine,
+@@ -296,6 +379,7 @@
+     vocabulary: u64,
+     /// What the load decodes with (`drafting`).
+     drafting: serde_json::Value,
++    benchmark: Option<serde_json::Value>,
+     engine: EngineClient,
+ }
+ 
+@@ -316,14 +400,19 @@
+ 
+ async fn health(State(identity): State<Identity>) -> Response {
+     match identity.engine.check() {
+-        Ok(()) => Json(json!({
+-            "model": identity.model,
+-            "context_tokens": identity.context_tokens,
+-            "vocabulary": identity.vocabulary,
+-            "drafting": identity.drafting,
+-            "ready": true,
+-        }))
+-        .into_response(),
++        Ok(()) => {
++            let mut body = json!({
++                "model": identity.model,
++                "context_tokens": identity.context_tokens,
++                "vocabulary": identity.vocabulary,
++                "drafting": identity.drafting,
++                "ready": true,
++            });
++            if let Some(benchmark) = identity.benchmark {
++                body["benchmark"] = benchmark;
++            }
++            Json(body).into_response()
++        },
+         Err(error) => (
+             StatusCode::SERVICE_UNAVAILABLE,
+             Json(json!({"error": {"message": error.to_string(), "type": "server_error"}})),
+@@ -360,20 +449,24 @@
+ 
+ fn start() {
+     if std::env::args().nth(1).as_deref() == Some(WORKER_ARGUMENT) {
++        if std::env::args().nth(2).is_some() {
++            eprintln!("magnitude-engine: Prepare worker takes no additional arguments");
++            std::process::exit(1);
++        }
+         if let Err(error) = log_to_stderr() {
+             eprintln!("magnitude-engine: {error}");
+             std::process::exit(1);
+         }
+-        let transport = match worker_process_transport() {
++        let transport = match prepare_worker_process_transport() {
+             Ok(transport) => transport,
+             Err(error) => {
+                 eprintln!("magnitude-engine: failed to open worker transport: {error}");
+                 std::process::exit(1);
+             }
+         };
+-        let served = serve_worker(transport);
++        let served = serve_prepare_worker(transport);
+         let code = match &served.exit {
+-            WorkerExit::Prepared | WorkerExit::Shutdown => 0,
++            WorkerExit::Prepared => 0,
+             exit => {
+                 eprintln!("magnitude-engine: worker ended: {exit:?}");
+                 1
+@@ -390,7 +483,8 @@
+ fn run() -> Result<(), String> {
+     let load_started = Instant::now();
+     let options = parse()?;
+-    let _telemetry = Telemetry::open(&options.telemetry_endpoint);
++    let _telemetry = options.telemetry_endpoint.as_deref().map(Telemetry::open);
++    // stderr logging and the owner's monitoring remain independent and enabled.
+     log_to_stderr()?;
+     let mut service = standard_service_limits();
+     if let Some(prefill_tokens) = options.prefill_tokens {
+@@ -457,12 +551,40 @@
+         worker_started.elapsed().as_secs_f64()
+     );
+     let backend = ready.ready_info().backend;
++    let benchmark = if options.offline_benchmark {
++        let info = ready.ready_info();
++        let requested = options.device.to_string();
++        if backend.as_str() != "vulkan"
++            || info.device.to_string() != requested
++            || info.active_devices.len() != 1
++            || info.active_devices[0].to_string() != requested
++            || context_tokens != 8192
++            || info.model.kv_codec != KvCodec::Dense
++            || info.model.lookahead
++            || info.model.method.proposals() != 0
++        {
++            return Err("canonical benchmark readback differs from requested single Vulkan profile".into());
++        }
++        Some(json!({
++            "mode": "canonical-no-cache",
++            "device": info.device.to_string(),
++            "backend": backend.as_str(),
++            "package_identity": info.package.to_string(),
++            "template_fingerprint": &info.template_fingerprint,
++            "kv_codec": info.model.kv_codec.identity(),
++            "lookahead": info.model.lookahead,
++            "optional_otlp_exporter": false,
++        }))
++    } else {
++        None
++    };
+     let (host, engine, _) = ready.into_parts();
+     let identity = Identity {
+         model: options.served_model.clone(),
+         context_tokens,
+         vocabulary,
+         drafting,
++        benchmark,
+         engine: engine.clone(),
+     };
+     let serving = Serving::new(Arc::new(Standalone {
+@@ -511,3 +633,43 @@
+             .map_err(|error| error.to_string())
+     })
+ }
++
++#[cfg(test)]
++mod offline_benchmark_tests {
++    use super::*;
++
++    fn arguments() -> Vec<String> {
++        let model = if cfg!(windows) { r"C:\Models\test.gguf" } else { "/models/test.gguf" };
++        ["--offline-benchmark", "--no-telemetry", "--model", model, "--no-projector",
++         "--host", "127.0.0.1", "--port", "18080", "--context-tokens", "8192",
++         "--method", "plain", "--lookahead", "off", "--kv-codec", "dense",
++         "--device", "vulkan:00112233-4455-6677-8899-aabbccddeeff"]
++            .into_iter().map(str::to_owned).collect()
++    }
++
++    #[test]
++    fn canonical_no_exporter_no_cache() {
++        let o = parse_arguments(arguments().into_iter()).unwrap();
++        assert!(o.offline_benchmark && o.telemetry_endpoint.is_none() && o.kernel_cache.is_none());
++    }
++
++    #[test]
++    fn rejects_broadening_the_pilot() {
++        for extra in [vec!["--host", "0.0.0.0"], vec!["--port", "0"],
++            vec!["--telemetry", "http://127.0.0.1:27686/v1/traces"],
++            vec!["--context-tokens", "4096"], vec!["--device", "auto"],
++            vec!["--cache-dir", "cache"], vec!["--fresh-tuning"],
++            vec!["--lookahead", "on"], vec!["--kv-codec", "affine-k8v4"],
++            vec!["--draft", "draft.gguf"], vec!["--projector", "projector.gguf"]] {
++            let args = arguments().into_iter().chain(extra.into_iter().map(str::to_owned));
++            assert!(parse_arguments(args).is_err());
++        }
++        let args = arguments().into_iter().filter(|a| a != "--no-telemetry");
++        assert!(parse_arguments(args).is_err());
++        let forbidden = if cfg!(windows) { r"\\invalid.invalid\share\profile.json" } else { "/definitely-not-present/profile.json" };
++        let args = ["--numerical-profile", forbidden].into_iter().map(str::to_owned)
++            .chain(arguments());
++        let error = parse_arguments(args).err().expect("pilot must reject before any file read");
++        assert_eq!(error, "offline benchmark forbids numerical-profile before reading files");
++    }
++}
+--- a/inference/engine/src/worker/mod.rs
++++ b/inference/engine/src/worker/mod.rs
+@@ -119,6 +119,16 @@
+ /// worker on a `Load`'s manifest, only prepare a `Prepare`'s, or only
+ /// measure the machine for a `Measure`.
+ pub fn serve_worker(transport: impl WorkerTransport) -> Served {
++    serve_worker_role(transport, false)
++}
++
++/// The standalone CLI starts a child only for kernel Prepare. A child in
++/// this role cannot load/serve or run a Measure request.
++pub fn serve_prepare_worker(transport: impl WorkerTransport) -> Served {
++    serve_worker_role(transport, true)
++}
++
++fn serve_worker_role(transport: impl WorkerTransport, preparation_only: bool) -> Served {
+     register_abort_quiescence();
+     let (mut receiver, mut sender) = transport.split();
+     let worker = EngineBuild::current();
+@@ -139,13 +149,14 @@
+         Ok(Some(HostMessage::Load {
+             manifest,
+             unprepared,
+-        })) => (manifest, unprepared),
++        })) if !preparation_only => (manifest, unprepared),
+         Ok(Some(HostMessage::Prepare { manifest })) => return prepare_only(manifest, sender).into(),
+-        Ok(Some(HostMessage::Measure { request })) => {
++        Ok(Some(HostMessage::Measure { request })) if !preparation_only => {
+             return measure::measure_only(request, sender)
+         }
+         Ok(Some(_)) => {
+-            return WorkerExit::ProtocolViolation("expected Load, Prepare or Measure".into()).into()
++            let expected = if preparation_only { "expected Prepare" } else { "expected Load, Prepare or Measure" };
++            return WorkerExit::ProtocolViolation(expected.into()).into()
+         }
+         Ok(None) => return WorkerExit::HostLost { reason: None }.into(),
+         Err(error) => return WorkerExit::HostLost { reason: Some(error.to_string()) }.into(),
+--- a/inference/engine/src/worker/transport.rs
++++ b/inference/engine/src/worker/transport.rs
+@@ -291,6 +291,14 @@
+     Ok(FramedTransport::new(io::stdin(), writer))
+ }
+ 
++/// CLI Prepare is an owned child role: require the dedicated inherited pipe,
++/// never fall back to a manually supplied stdout protocol.
++pub fn prepare_worker_process_transport() -> io::Result<ProcessWorkerTransport> {
++    let writer = magnitude_service_utils::worker_ipc::take_inherited_ipc_writer()?
++        .ok_or_else(|| io::Error::new(io::ErrorKind::PermissionDenied, "Prepare requires the inherited IPC writer"))?;
++    Ok(FramedTransport::new(io::stdin(), writer))
++}
++
+ #[cfg(test)]
+ mod tests {
+     use super::*;
