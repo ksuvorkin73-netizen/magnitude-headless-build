@@ -134,6 +134,7 @@ if ($spirv.Count -ne 1) { throw 'Exact SPIRV-Headers CMake package absent/ambigu
 $env:Path=(Join-Path $depsRoot 'bin')+';'+(Join-Path $depsRoot 'tools/shaderc')+';'+$env:Path
 Assert-Capacity 6 'after open-source Vulkan dependencies'
 Fetch-Exact $src 'https://github.com/ggml-org/llama.cpp.git' $upstream
+if ((git -C $src rev-parse 'HEAD^{tree}').Trim() -cne 'a78720d389bb2f04a43727bae444326a7587b343') { throw 'Pinned upstream tree mismatch' }
 Fetch-Exact $patchRoot 'https://github.com/danslo/neutrino2-vulkan.git' $port
 foreach ($p in $upstreamPins.Keys) { Assert-Blob $src $p $upstreamPins[$p] }
 Assert-Blob $patchRoot 'flake.nix' '63bc54e76f0dc53958db64ec14dfcad258e788a3'
@@ -144,17 +145,29 @@ foreach ($p in $patches.Keys) {
     $patch=Join-Path $patchRoot $p
     foreach ($line in Get-Content -LiteralPath $patch) {
         if ($line -match '^diff --git a/([^ ]+) b/([^ ]+)$') {
-            if ($Matches[1] -ne $Matches[2] -or $Matches[2] -notmatch '^(ggml|src|tests)/[-A-Za-z0-9_./]+$' -or $Matches[2] -match '(^|/)\.\.(/|$)') { throw 'Unexpected patch path' }
-            [void]$changedExpected.Add($Matches[2])
+            # Save the two path captures before any further regex mutates $Matches.
+            $from=$Matches[1]
+            $to=$Matches[2]
+            if ($from -cne $to -or $to -cnotmatch '^(ggml|src|tests)/[-A-Za-z0-9_./]+$' -or $to -match '(^|/)\.\.(/|$)') { throw 'Unexpected patch path' }
+            [void]$changedExpected.Add($to)
         }
     }
     git -C $src apply --index --check -- $patch
     git -C $src apply --index -- $patch
 }
-$changed=@(git -C $src diff --cached --name-only)
-if (@(Compare-Object @($changedExpected|Sort-Object) @($changed|Sort-Object)).Count -ne 0) { throw 'Unexpected patched tree changes' }
-$patchedTree=(git -C $src write-tree).Trim()
-if ($patchedTree -notmatch '^[0-9a-f]{40}$') { throw 'Patched tree missing' }
+function Assert-PatchedTree([string]$Root,[Collections.Generic.HashSet[string]]$Expected) {
+    [string[]]$changed=@(git -C $Root diff --cached --name-only --no-renames)
+    if ($Expected.Count -ne 43 -or $changed.Count -ne 43 -or -not $Expected.SetEquals($changed)) { throw 'Unexpected patched net path set' }
+    [Array]::Sort($changed,[StringComparer]::Ordinal)
+    $listBytes=[Text.Encoding]::UTF8.GetBytes(($changed -join "`n")+"`n")
+    $listHash=[Convert]::ToHexString([Security.Cryptography.SHA256]::HashData($listBytes)).ToLowerInvariant()
+    if ($listHash -cne 'c0c67020994d2ba3601ae1fbc4a82e4d0295feb3a6964b8cf70f2b98949cab7c') { throw 'Pinned patched path list mismatch' }
+    $tree=(git -C $Root write-tree).Trim()
+    if ($tree -cne 'f53d2e339b1353c025cde2e5381c1a32bff464d7') { throw 'Pinned final patched tree mismatch' }
+    if (@(git -C $Root diff --name-only --no-renames).Count -ne 0 -or @(git -C $Root ls-files --others).Count -ne 0) { throw 'Patched source worktree changed outside staged tree' }
+    return $tree
+}
+$patchedTree=Assert-PatchedTree $src $changedExpected
 Assert-Capacity 5 'before configure'
 $vswhere=Join-Path ([Environment]::GetEnvironmentVariable('ProgramFiles(x86)')) 'Microsoft Visual Studio/Installer/vswhere.exe'
 $vs=(& $vswhere -latest -products '*' -requires Microsoft.VisualStudio.Component.VC.Tools.x86.x64 -property installationPath | Select-Object -First 1)
@@ -196,6 +209,9 @@ foreach ($f in @($server,$tests)) { if (-not (Test-Path -LiteralPath $f -PathTyp
 & $tests test -b CPU -o MUL_MAT_ID_TB -p 'n_mats=2([,)]|$)' 2>&1 | Tee-Object -FilePath (Join-Path $out 'cpu-op-test.txt')
 if ($LASTEXITCODE -ne 0) { throw 'Synthetic packed operator test failed' }
 if (-not (Select-String -LiteralPath (Join-Path $out 'cpu-op-test.txt') -Pattern 'MUL_MAT_ID_TB.*OK' -Quiet)) { throw 'No positive packed CPU operator smoke result' }
+$finalTree=Assert-PatchedTree $src $changedExpected
+if ($finalTree -cne $patchedTree) { throw 'Patched tree changed during build' }
+@("post_build_tree=$finalTree",'patched_paths=43','patched_path_list_sha256=c0c67020994d2ba3601ae1fbc4a82e4d0295feb3a6964b8cf70f2b98949cab7c') | Add-Content -LiteralPath (Join-Path $out 'provenance.txt')
 $deps=@(dumpbin /DEPENDENTS $server)
 $deps | Set-Content -LiteralPath (Join-Path $out 'server-dependencies.txt') -Encoding utf8
 dumpbin /HEADERS $server | Set-Content -LiteralPath (Join-Path $out 'server-pe-headers.txt') -Encoding utf8
