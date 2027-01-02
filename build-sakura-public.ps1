@@ -226,6 +226,32 @@ git -C $src apply --index --check -- $sentinelPatch
 git -C $src apply --index -- $sentinelPatch
 if ((git -C $src rev-parse ':tests/test-backend-ops.cpp').Trim() -cne 'c07cda6590ea953ee61f3ffad856d66d43aef91b' -or (Get-FileHash -LiteralPath $testSource -Algorithm SHA256).Hash.ToLowerInvariant() -cne '0e414d0322d3c653bd8bba4b9a4b4bd55c7c8b3ec943fd7841cbeb83fa1dda7b') { throw 'Patched test source mismatch after sentinel fix' }
 $patchedTree=Assert-PatchedTree $src $changedExpected 'sentinel-fix'
+$guardPatch=Join-Path $PSScriptRoot 'joined83-vulkan-forward.diff'
+$guardPin='c1927a556c6980ba2f88f166401cbc6b272299b07df89b95d6e62ff4efe775bf'
+if ((Get-FileHash -LiteralPath $guardPatch -Algorithm SHA256).Hash.ToLowerInvariant() -cne $guardPin) { throw 'Unexpected guard delta' }
+$guardPins=[ordered]@{
+    'ggml/src/ggml-backend.cpp'=@('88def150521abb73e60d585a6485b8925d01409d','bd064a79cc1ae25e89f7e9081f48bedf020af2c9')
+    'ggml/src/ggml-vulkan/ggml-vulkan-types.h'=@('eb2c5889175671c37aeaa577a1b745bca716f0ce','8a2bf212a2f46b090af47494f1c4003b4e6f8e95')
+    'ggml/src/ggml-vulkan/ggml-vulkan.cpp'=@('a8623f28347ef8934e44c93483c3b4588c63028c','19aa00bcfdf12042de2e2292cd5269cb95231a68')
+    'tools/server/server.cpp'=@('de5bea8b47bb42af0f3a8887c84b7c7e7d332ed7','6ceee4444f673a6bd90e60fb913df69120420410')
+    'tools/server/server-context.cpp'=@('d6be6561b03df6099866945530db15653005f941','b2d24201e5b43d9858eb09e72174c939a59c863a')
+}
+function Assert-GuardTree {
+    $tree=(git -C $src write-tree).Trim()
+    $actual=@(git -C $src diff --name-only --no-renames $patchedTree $tree --)
+    if ($actual.Count -ne $guardPins.Count -or @(git -C $src diff --name-only --no-renames).Count -ne 0 -or @(git -C $src ls-files --others).Count -ne 0) { throw 'Guard change set' }
+    foreach ($path in $guardPins.Keys) {
+        if ($actual -cnotcontains $path -or (git -C $src rev-parse "$($patchedTree):$path").Trim() -cne $guardPins[$path][0] -or
+            (git -C $src rev-parse "$($tree):$path").Trim() -cne $guardPins[$path][1] -or
+            (git -C $src hash-object --no-filters -- $path).Trim() -cne $guardPins[$path][1] -or
+            !(git -C $src ls-tree $tree -- $path).StartsWith('100644 blob ')) { throw "Guard bytes: $path" }
+    }
+    return $tree
+}
+git -C $src apply --index --check --whitespace=error -- $guardPatch
+git -C $src apply --index --whitespace=error -- $guardPatch
+$guardTree=Assert-GuardTree
+
 Assert-Capacity 5 'before configure'
 $vswhere=Join-Path ([Environment]::GetEnvironmentVariable('ProgramFiles(x86)')) 'Microsoft Visual Studio/Installer/vswhere.exe'
 $vs=(& $vswhere -latest -products '*' -requires Microsoft.VisualStudio.Component.VC.Tools.x86.x64 -property installationPath | Select-Object -First 1)
@@ -249,7 +275,7 @@ $vcOutput -split '\r?\n' | ForEach-Object {
 foreach ($cmd in @('cl.exe','link.exe','dumpbin.exe','cmake','ninja')) { Get-Command $cmd -ErrorAction Stop | Out-Null }
 if (-not $env:WindowsSdkDir -or -not (Test-Path -LiteralPath $env:WindowsSdkDir)) { throw 'Windows SDK absent' }
 New-Item -ItemType Directory -Path $out | Out-Null
-@("upstream=$upstream","port=$port","port_tree=$portTree","header_tree=$headerTree","patched_tree=$patchedTree","test_header_patch_sha256=d82874d497091a07ed400e7ff1401f0e3e7258f64b3ec897b08ffa139bdc1b5c","test_sentinel_patch_sha256=f464513e850c7c57a1aaa208a735599bc14c98a66909493821b5b2a08ac7ad21","recipe=$env:GITHUB_SHA","run=$env:GITHUB_RUN_ID","image=$env:ImageOS $env:ImageVersion","MSVC=$env:VCToolsVersion","WindowsSDK=$env:WindowsSDKVersion","vcpkgRegistry=$vcpkgCommit","vcpkgExecutableSHA256=$((Get-FileHash -LiteralPath $vcpkgTool).Hash)","vcpkgTool=$vcpkgVersion","glslcSHA256=$((Get-FileHash -LiteralPath $glslc).Hash)","vulkanImportLibSHA256=$((Get-FileHash -LiteralPath $vkLib).Hash)","runnerVulkanLoaderSHA256=$((Get-FileHash -LiteralPath $vkLoader).Hash)") | Set-Content -LiteralPath (Join-Path $out 'provenance.txt') -Encoding utf8
+@("upstream=$upstream","port=$port","port_tree=$portTree","header_tree=$headerTree","pre_guard_tree=$patchedTree","patched_tree=$guardTree","guard_sha256=$guardPin","test_header_patch_sha256=d82874d497091a07ed400e7ff1401f0e3e7258f64b3ec897b08ffa139bdc1b5c","test_sentinel_patch_sha256=f464513e850c7c57a1aaa208a735599bc14c98a66909493821b5b2a08ac7ad21","recipe=$env:GITHUB_SHA","run=$env:GITHUB_RUN_ID","image=$env:ImageOS $env:ImageVersion","MSVC=$env:VCToolsVersion","WindowsSDK=$env:WindowsSDKVersion","vcpkgRegistry=$vcpkgCommit","vcpkgExecutableSHA256=$((Get-FileHash -LiteralPath $vcpkgTool).Hash)","vcpkgTool=$vcpkgVersion","glslcSHA256=$((Get-FileHash -LiteralPath $glslc).Hash)","vulkanImportLibSHA256=$((Get-FileHash -LiteralPath $vkLib).Hash)","runnerVulkanLoaderSHA256=$((Get-FileHash -LiteralPath $vkLoader).Hash)") | Set-Content -LiteralPath (Join-Path $out 'provenance.txt') -Encoding utf8
 $vcpkgPlan | Set-Content -LiteralPath (Join-Path $out 'vcpkg-plan.txt') -Encoding utf8
 $vcpkgList | Set-Content -LiteralPath (Join-Path $out 'vcpkg-versions.txt') -Encoding utf8
 cmake --version | Add-Content -LiteralPath (Join-Path $out 'provenance.txt')
@@ -274,9 +300,9 @@ foreach ($rate in 4..8) {
     if ($rateMatches.Count -ne 1) { throw "Missing or duplicate positive packed CPU smoke result for rate $rate" }
 }
 if (@($smokeLines|Where-Object { $_ -cmatch '^\s*5/5 tests passed\s*$' }).Count -ne 1) { throw 'Missing exact 5/5 packed CPU smoke summary' }
-$finalTree=Assert-PatchedTree $src $changedExpected 'sentinel-fix'
-if ($finalTree -cne $patchedTree) { throw 'Patched tree changed during build' }
-@("post_build_tree=$finalTree",'patched_paths=43','patched_path_list_sha256=c0c67020994d2ba3601ae1fbc4a82e4d0295feb3a6964b8cf70f2b98949cab7c') | Add-Content -LiteralPath (Join-Path $out 'provenance.txt')
+$finalTree=Assert-GuardTree
+if ($finalTree -cne $guardTree) { throw 'Patched tree changed during build' }
+@("post_build_tree=$finalTree",'guard_delta_paths=5','pre_guard_paths=43','pre_guard_path_list_sha256=c0c67020994d2ba3601ae1fbc4a82e4d0295feb3a6964b8cf70f2b98949cab7c') | Add-Content -LiteralPath (Join-Path $out 'provenance.txt')
 $deps=@(dumpbin /DEPENDENTS $server)
 $deps | Set-Content -LiteralPath (Join-Path $out 'server-dependencies.txt') -Encoding utf8
 dumpbin /HEADERS $server | Set-Content -LiteralPath (Join-Path $out 'server-pe-headers.txt') -Encoding utf8

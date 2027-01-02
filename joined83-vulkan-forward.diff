@@ -1,0 +1,345 @@
+diff --git a/ggml/src/ggml-backend.cpp b/ggml/src/ggml-backend.cpp
+index 88def150521abb73e60d585a6485b8925d01409d..bd064a79cc1ae25e89f7e9081f48bedf020af2c9 100644
+--- a/ggml/src/ggml-backend.cpp
++++ b/ggml/src/ggml-backend.cpp
+@@ -813,8 +813,56 @@
+     return err;
+ }
+ 
++#include <atomic>
++#include <cstdint>
++#include <mutex>
++
++// Only the statically linked trial server arms this guard. The same build
++// still runs upstream test-backend-ops on CPU without granting a model lease.
++namespace donny_packed {
++static std::atomic<bool> armed{false}, rejected{false};
++static std::atomic<uint64_t> completed_tb{0}, completed_nf{0};
++bool begin() { return !armed.exchange(true); }
++bool active() { return armed.load(); }
++void reject() { rejected.store(true); }
++static std::atomic<uint64_t> generation{1};
++static std::mutex boundary;
++uint64_t current() { return generation.load(); }
++void complete(unsigned mask, uint64_t tag) {
++    const std::lock_guard<std::mutex> hold(boundary);
++    if (tag != current()) { reject(); return; }
++    if (mask & 1u) ++completed_tb;
++    if (mask & 2u) ++completed_nf;
++}
++void snapshot(uint64_t & tb, uint64_t & nf) {
++    const std::lock_guard<std::mutex> hold(boundary);
++    ++generation;
++    tb = completed_tb.load();
++    nf = completed_nf.load();
++}
++bool advanced(uint64_t tb, uint64_t nf) {
++    return active() && completed_tb.load() > tb && completed_nf.load() > nf && !rejected.load();
++}
++}
++
+ enum ggml_status ggml_backend_graph_compute_async(ggml_backend_t backend, struct ggml_cgraph * cgraph) {
+     GGML_ASSERT(backend);
++    if (donny_packed::active()) {
++        auto * dev = ggml_backend_get_device(backend);
++        auto * reg = dev ? ggml_backend_dev_backend_reg(dev) : nullptr;
++        const bool gpu = reg && (ggml_backend_dev_type(dev) == GGML_BACKEND_DEVICE_TYPE_IGPU ||
++                                 ggml_backend_dev_type(dev) == GGML_BACKEND_DEVICE_TYPE_GPU) &&
++                         strcmp(ggml_backend_reg_name(reg), "Vulkan") == 0;
++        if (!gpu) {
++            for (int i = 0; i < cgraph->n_nodes; ++i) {
++                const auto * t = cgraph->nodes[i];
++                if ((t->flags & GGML_TENSOR_FLAG_COMPUTE) && !ggml_op_is_empty(t->op) && !ggml_is_empty(t)) {
++                    donny_packed::reject();
++                    return GGML_STATUS_FAILED;
++                }
++            }
++        }
++    }
+     return backend->iface.graph_compute(backend, cgraph);
+ }
+ 
+diff --git a/ggml/src/ggml-vulkan/ggml-vulkan-types.h b/ggml/src/ggml-vulkan/ggml-vulkan-types.h
+index eb2c5889175671c37aeaa577a1b745bca716f0ce..8a2bf212a2f46b090af47494f1c4003b4e6f8e95 100644
+--- a/ggml/src/ggml-vulkan/ggml-vulkan-types.h
++++ b/ggml/src/ggml-vulkan/ggml-vulkan-types.h
+@@ -1256,6 +1256,9 @@
+ };
+ 
+ struct vk_context_struct {
++    struct ggml_backend_vk_context * donny_owner = nullptr;
++    unsigned donny_ops = 0;
++    uint64_t donny_recorded_at = 0;
+     vk_submission * s;
+     std::vector<vk_sequence> seqs;
+ 
+@@ -1363,6 +1366,9 @@
+ };
+ 
+ struct ggml_backend_vk_context {
++    VkPhysicalDevice donny_bound = VK_NULL_HANDLE;
++    unsigned donny_submitted = 0;
++    uint64_t donny_submitted_at = 0;
+     std::string name;
+ 
+     vk_device device;
+diff --git a/ggml/src/ggml-vulkan/ggml-vulkan.cpp b/ggml/src/ggml-vulkan/ggml-vulkan.cpp
+index a8623f28347ef8934e44c93483c3b4588c63028c..19aa00bcfdf12042de2e2292cd5269cb95231a68 100644
+--- a/ggml/src/ggml-vulkan/ggml-vulkan.cpp
++++ b/ggml/src/ggml-vulkan/ggml-vulkan.cpp
+@@ -4,6 +4,102 @@
+ #define GGML_COMMON_IMPL_CPP
+ #include "ggml-common.h"
+ 
++#ifndef NOMINMAX
++#define NOMINMAX
++#endif
++#include <windows.h>
++#include <dxgi1_4.h>
++#include <cstring>
++#include <cwchar>
++#include <atomic>
++
++namespace donny_packed {
++bool active();
++void reject();
++uint64_t current();
++void complete(unsigned, uint64_t);
++static std::atomic<bool> bound{false};
++
++// The owner already pins the complete signed, canonical profile and the
++// directory during this process. The server may veto, never issue a grant.
++static bool expected_adapter(uint64_t actual) {
++    wchar_t path[32768];
++    const DWORD cap = DWORD(sizeof(path) / sizeof(path[0]));
++    const DWORD size = GetModuleFileNameW(nullptr, path, cap);
++    if (!size || size >= cap) return false;
++    auto * slash = std::wcsrchr(path, L'\\');
++    if (!slash || wcscpy_s(slash + 1, cap - size_t(slash + 1 - path), L"sakura-packed-profile.json")) return false;
++    const HANDLE f = CreateFileW(path, GENERIC_READ, FILE_SHARE_READ, nullptr, OPEN_EXISTING,
++                                  FILE_FLAG_OPEN_REPARSE_POINT, nullptr);
++    if (f == INVALID_HANDLE_VALUE) return false;
++    BY_HANDLE_FILE_INFORMATION meta{};
++    char buf[1497];
++    DWORD used = 0;
++    const bool match = GetFileType(f) == FILE_TYPE_DISK && GetFileInformationByHandle(f, &meta) &&
++        !(meta.dwFileAttributes & (FILE_ATTRIBUTE_REPARSE_POINT | FILE_ATTRIBUTE_DIRECTORY)) &&
++        meta.nNumberOfLinks == 1 && !meta.nFileSizeHigh && meta.nFileSizeLow == sizeof(buf) &&
++        ReadFile(f, buf, sizeof(buf), &used, nullptr) && used == sizeof(buf);
++    if (!CloseHandle(f) || !match) return false;
++    constexpr char prefix[] = "\"device_luid\":\"";
++    constexpr char suffix[] = "\",\"device_name\":\"Intel Arc 140V\",";
++    if (std::memcmp(buf + 296 - (sizeof(prefix)-1), prefix, sizeof(prefix)-1) ||
++        std::memcmp(buf + 312, suffix, sizeof(suffix)-1) || !actual) return false;
++    for (unsigned i = 0; i != 16; ++i)
++        if (buf[296 + i] != "0123456789abcdef"[(actual >> ((15-i)*4)) & 15]) return false;
++    return true;
++}
++
++// Check the actual physical device used by the command queue. Index,
++// driver label and historical Windows adapter numbers are never evidence.
++static bool bind(ggml_backend_vk_context * ctx) {
++    if (ctx->device->serialize_submissions || ctx->device->compute_queue == nullptr) return false;
++    if (ctx->donny_bound) return ctx->donny_bound == VkPhysicalDevice(ctx->device->physical_device);
++    if (bound.exchange(true)) return false; // a second context cannot inherit another queue's completions
++    vk::PhysicalDeviceIDProperties ids{};
++    vk::PhysicalDeviceProperties2 props{};
++    props.pNext = &ids;
++    ctx->device->physical_device.getProperties2(&props); // vkGetPhysicalDeviceProperties2
++    if (ids.deviceLUIDValid != VK_TRUE || !ids.deviceNodeMask ||
++        (ids.deviceNodeMask & (ids.deviceNodeMask - 1u)) || props.properties.vendorID != 0x8086 ||
++        props.properties.deviceType != vk::PhysicalDeviceType::eIntegratedGpu) return false;
++    LUID key{};
++    uint64_t value{};
++    static_assert(sizeof(key) == VK_LUID_SIZE && sizeof(key) == sizeof(value), "LUID size");
++    std::memcpy(&key, &ids.deviceLUID[0], sizeof(key));
++    std::memcpy(&value, &key, sizeof(value));
++    if (!expected_adapter(value)) return false;
++    auto dll = LoadLibraryExW(L"dxgi.dll", nullptr, LOAD_LIBRARY_SEARCH_SYSTEM32);
++    if (!dll) return false;
++    using Factory = HRESULT (WINAPI *)(REFIID, void **);
++    auto create = reinterpret_cast<Factory>(GetProcAddress(dll, "CreateDXGIFactory1"));
++    IDXGIFactory4 * factory = nullptr;
++    IDXGIAdapter1 * adapter = nullptr;
++    DXGI_ADAPTER_DESC1 info{};
++    const bool ok = create && SUCCEEDED(create(IID_PPV_ARGS(&factory))) && factory &&
++        SUCCEEDED(factory->EnumAdapterByLuid(key, IID_PPV_ARGS(&adapter))) && adapter &&
++        SUCCEEDED(adapter->GetDesc1(&info)) && factory->IsCurrent() &&
++        !(info.Flags & (DXGI_ADAPTER_FLAG_SOFTWARE | DXGI_ADAPTER_FLAG_REMOTE)) &&
++        info.VendorId == props.properties.vendorID && info.DeviceId == props.properties.deviceID &&
++        std::memcmp(&info.AdapterLuid, &key, sizeof(key)) == 0;
++    if (adapter) adapter->Release();
++    if (factory) factory->Release();
++    FreeLibrary(dll);
++    if (ok) ctx->donny_bound = VkPhysicalDevice(ctx->device->physical_device);
++    return ok;
++}
++
++static void recorded(ggml_backend_vk_context * ctx, const vk_context & sub, unsigned bit) {
++    if (!active()) return;
++    if (!ctx->donny_bound || !sub || !sub->s || !sub->p || sub->p->q != ctx->device->compute_queue.get() ||
++        (sub->donny_owner && sub->donny_owner != ctx)) { reject(); return; }
++    const auto tag = current();
++    if (sub->donny_ops && sub->donny_recorded_at != tag) { reject(); return; }
++    sub->donny_recorded_at = tag;
++    sub->donny_owner = ctx;
++    sub->donny_ops |= bit;
++}
++}
++
+ static vk_device_architecture get_device_architecture(const vk::PhysicalDevice& device) {
+     vk::PhysicalDeviceProperties props = device.getProperties();
+ 
+@@ -1037,6 +1133,19 @@
+     }
+ 
+     ctx->p->q->handle->submit(submit_infos, fence);
++    if (ctx->donny_ops) {
++        auto * owner = ctx->donny_owner;
++        if (!owner || ctx->donny_recorded_at != donny_packed::current() ||
++            (owner->donny_submitted && owner->donny_submitted_at != ctx->donny_recorded_at) ||
++            submit_infos.empty() || ctx->p->q != owner->device->compute_queue.get()) {
++            donny_packed::reject();
++        } else {
++            owner->donny_submitted_at = ctx->donny_recorded_at;
++            owner->donny_submitted |= ctx->donny_ops;
++        }
++        ctx->donny_owner = nullptr;
++        ctx->donny_ops = 0;
++    }
+ 
+     ctx->seqs.clear();
+ }
+@@ -12608,6 +12717,7 @@
+         vk_pipeline pipeline = ctx->device->pipeline_inkling2_nf[bits - 3][size];
+         ggml_pipeline_request_descriptor_sets(ctx, pipeline, 1);
+         ggml_vk_dispatch_pipeline(ctx, subctx, pipeline, { buf(data), buf(dst->src[1]), buf(dst->src[2]), buf(dst) }, pc, { n_tokens, n, 1 });
++        if (n && n_tokens) donny_packed::recorded(ctx, subctx, 2u);
+     } else if (strcmp(id, "ggml_inkling2_ctrl_down") == 0) {
+         const vk_op_inkling2_push_constants pc = { { (uint32_t) dst->src[0]->ne[0], n_tokens, n, 0 }, { f0, 0.0f } };
+         vk_pipeline pipeline = ctx->device->pipeline_inkling2_ctrl_down[n_tokens >= 16];
+@@ -12783,6 +12893,7 @@
+             d_dst,
+             d_map,
+         }, pc, { pc.n_rows, n_groups, 1 });
++    if (pc.n_rows && n_groups) donny_packed::recorded(ctx, subctx, 1u);
+     // an op that runs at the same time must not write to these buffers before this one has read them
+     ctx->prealloc_y_need_sync = true;
+     if (grouped) {
+@@ -15963,6 +16074,10 @@
+         }
+         if (!ctx->device->serialize_submissions) {
+             ggml_vk_wait_for_fence(ctx);
++            if (ctx->donny_submitted) {
++                donny_packed::complete(ctx->donny_submitted, ctx->donny_submitted_at);
++                ctx->donny_submitted = 0;
++            }
+         }
+         ctx->submit_pending = false;
+         if (cmd_buf) {
+@@ -16780,6 +16895,10 @@
+ static ggml_status ggml_backend_vk_graph_compute(ggml_backend_t backend, ggml_cgraph * cgraph) {
+     VK_LOG_DEBUG("ggml_backend_vk_graph_compute(" << cgraph->n_nodes << " nodes)");
+     ggml_backend_vk_context * ctx = (ggml_backend_vk_context *)backend->context;
++    if (donny_packed::active() && !donny_packed::bind(ctx)) {
++        donny_packed::reject();
++        return GGML_STATUS_FAILED;
++    }
+ 
+     ctx->device->diag_cgraph = nullptr;
+     ctx->device->diag_prev_start = -1;
+diff --git a/tools/server/server.cpp b/tools/server/server.cpp
+index de5bea8b47bb42af0f3a8887c84b7c7e7d332ed7..6ceee4444f673a6bd90e60fb913df69120420410 100644
+--- a/tools/server/server.cpp
++++ b/tools/server/server.cpp
+@@ -26,6 +26,12 @@
+ #include <windows.h>
+ #endif
+ 
++#include <cstdint>
++namespace donny_packed {
++bool begin();
++bool advanced(uint64_t, uint64_t);
++}
++
+ static std::function<void(int)> shutdown_handler;
+ static std::atomic_flag is_terminating = ATOMIC_FLAG_INIT;
+ 
+@@ -736,6 +742,7 @@
+ 
+     // setup communication child --> router, or to the SSE clients
+     ctx_server.set_state_callback([&](server_state state, json payload) {
++        if (state == SERVER_STATE_READY && !donny_packed::advanced(0, 0)) return;
+         if (managed) {
+             role.notify_to_router(server_state_to_str(state), payload);
+             return;
+@@ -750,7 +757,8 @@
+ 
+     notify_status(SERVER_MODEL_STATUS_LOADING);
+ 
+-    if (!ctx_server.load_model(params)) {
++    if (params.n_parallel != 1 || !params.warmup || !donny_packed::begin() ||
++        !ctx_server.load_model(params) || !donny_packed::advanced(0, 0)) {
+         notify_status(SERVER_MODEL_STATUS_UNLOADED, {{"exit_code", 1}});
+         clean_up();
+         ctx_http.join();
+diff --git a/tools/server/server-context.cpp b/tools/server/server-context.cpp
+index d6be6561b03df6099866945530db15653005f941..b2d24201e5b43d9858eb09e72174c939a59c863a 100644
+--- a/tools/server/server-context.cpp
++++ b/tools/server/server-context.cpp
+@@ -268,9 +268,18 @@
+     }
+ };
+ 
++namespace donny_packed {
++bool active();
++void snapshot(uint64_t &, uint64_t &);
++bool advanced(uint64_t, uint64_t);
++}
++
+ struct server_slot {
+     int id;
+ 
++    uint64_t donny_tb = 0, donny_nf = 0;
++    bool donny_failed = false;
++
+     llama_context * ctx_tgt = nullptr;
+     llama_context * ctx_dft = nullptr;
+ 
+@@ -2096,6 +2105,9 @@
+         slot.n_predict_max = task.params.n_predict != -1 ? task.params.n_predict : params_base.n_predict;
+ 
+         slot.task = std::make_unique<const server_task>(std::move(task));
++        // One slot only. Warmup and earlier requests cannot prove this response.
++        donny_packed::snapshot(slot.donny_tb, slot.donny_nf);
++        slot.donny_failed = false;
+ 
+         if (slot.task->type == SERVER_TASK_TYPE_TTS) {
+             slot.state = SLOT_STATE_PROCESSING_PROMPT;
+@@ -2345,7 +2357,18 @@
+         queue_results.send(std::move(res));
+     }
+ 
++    bool packed_output(server_slot & slot) {
++        if (!donny_packed::active()) return true;
++        if (slot.donny_failed) return false;
++        if (donny_packed::advanced(slot.donny_tb, slot.donny_nf)) return true;
++        slot.donny_failed = true;
++        slot.has_next_token = false;
++        send_error(slot, "Packed GPU execution not confirmed", ERROR_TYPE_SERVER);
++        return false;
++    }
++
+     void send_partial_response(server_slot & slot, const completion_token_output & tkn, bool is_progress, bool is_begin = false) {
++        if (!is_begin && !is_progress && !packed_output(slot)) return;
+         auto res = std::make_unique<server_task_result_cmpl_partial>();
+ 
+         res->id    = slot.task->id;
+@@ -2401,6 +2424,7 @@
+     }
+ 
+     void send_final_response(server_slot & slot) {
++        if (!packed_output(slot)) return;
+         auto res = std::make_unique<server_task_result_cmpl_final>();
+ 
+         res->id      = slot.task->id;
