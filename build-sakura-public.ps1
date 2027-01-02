@@ -252,6 +252,295 @@ git -C $src apply --index --check --whitespace=error -- $guardPatch
 git -C $src apply --index --whitespace=error -- $guardPatch
 $guardTree=Assert-GuardTree
 
+$initialGuardTree=$guardTree
+$readbackPins=[ordered]@{}
+$noBom=[Text.UTF8Encoding]::new($false,$true)
+function Replace-UniqueGuardLine([string]$old,[string]$new) {
+    $old=$old.Replace("`r`n","`n")
+    $new=$new.Replace("`r`n","`n")
+    $p=$script:guardText.IndexOf($old,[StringComparison]::Ordinal)
+    if ($p -lt 0 -or $p -ne $script:guardText.LastIndexOf($old,[StringComparison]::Ordinal)) {throw 'Missing or ambiguous guard text'}
+    $script:guardText=$script:guardText.Replace($old,$new)
+}
+$path='ggml/src/ggml-backend.cpp'
+$target=Join-Path $src $path
+$guardText=$noBom.GetString([IO.File]::ReadAllBytes($target))
+if ((git -C $src hash-object --no-filters -- $path).Trim() -cne $guardPins[$path][1]) {throw 'Guard preimage'}
+$pre=@'
+static std::atomic<uint64_t> completed_tb{0}, completed_nf{0};
+'@
+$post=@'
+static std::atomic<uint64_t> completed_tb{0}, completed_nf{0}, non_gpu{0};
+uint64_t cpu_nodes() { return non_gpu.load(); }
+'@
+Replace-UniqueGuardLine $pre $post
+$pre=@'
+                    donny_packed::reject();
+                    return GGML_STATUS_FAILED;
+'@
+$post=@'
+                    ++donny_packed::non_gpu;
+                    donny_packed::reject();
+                    return GGML_STATUS_FAILED;
+'@
+Replace-UniqueGuardLine $pre $post
+$expected=[Security.Cryptography.SHA256]::HashData($noBom.GetBytes($guardText))
+$readbackPins[$path]=[Convert]::ToHexString($expected)
+[IO.File]::WriteAllText($target,$guardText,$noBom)
+git -C $src add -- $path
+if ($LASTEXITCODE -ne 0) {throw 'Could not stage declared source'}
+$guardPins[$path][1]=(git -C $src hash-object --no-filters -- $path).Trim()
+$path='ggml/src/ggml-vulkan/ggml-vulkan.cpp'
+$target=Join-Path $src $path
+$guardText=$noBom.GetString([IO.File]::ReadAllBytes($target))
+if ((git -C $src hash-object --no-filters -- $path).Trim() -cne $guardPins[$path][1]) {throw 'Guard preimage'}
+$pre=@'
+static std::atomic<bool> bound{false};
+'@
+$post=@'
+static std::atomic<bool> bound{false};
+}
+// One private child-to-owner measurement stream. It has no command, path,
+// network endpoint, signing material or authority over process admission.
+#include <string>
+#include <cstring>
+#include <bcrypt.h>
+#pragma comment(lib, "bcrypt.lib")
+namespace donny_packed {
+void reject();
+uint64_t current();
+bool advanced(uint64_t, uint64_t);
+uint64_t cpu_nodes();
+static struct Evidence {
+    SRWLOCK lock = SRWLOCK_INIT;
+    HANDLE output = nullptr;
+    uint64_t attempt[2] = {};
+    unsigned char transport[32] = {};
+    uint64_t birth = 0, luid = 0, phase = 1, submitted = 0;
+    uint64_t tb = 0, nf = 0, completed = 0;
+} evidence;
+struct Exclusive {
+    Exclusive() { AcquireSRWLockExclusive(&evidence.lock); }
+    ~Exclusive() { ReleaseSRWLockExclusive(&evidence.lock); }
+};
+bool open_evidence(std::string & channel) {
+    const Exclusive lock;
+    auto & e = evidence;
+    wchar_t raw[50] = {};
+    constexpr auto name = L"DONNY_DISPATCH_V1";
+    if (!channel.empty() || e.output || GetEnvironmentVariableW(name, raw, 50) != 48 ||
+        !SetEnvironmentVariableW(name, nullptr)) return false;
+    uint64_t parts[3] = {};
+    for (unsigned i = 0; i < 48; ++i) {
+        const auto c = raw[i];
+        if (!(c >= L'0' && c <= L'9') && !(c >= L'a' && c <= L'f')) return false;
+        parts[i/16] = (parts[i/16]<<4) | uint64_t(c <= L'9' ? c-L'0' : c-L'a'+10);
+    }
+    HANDLE h = reinterpret_cast<HANDLE>(uintptr_t(parts[0]));
+    DWORD flags = 0;
+    FILETIME birth{}, end{}, kernel{}, user{};
+    if (!h || !(parts[1]|parts[2]) || GetFileType(h) != FILE_TYPE_PIPE ||
+        !GetHandleInformation(h, &flags) || !(flags & HANDLE_FLAG_INHERIT) ||
+        !SetHandleInformation(h, HANDLE_FLAG_INHERIT, 0) ||
+        !GetProcessTimes(GetCurrentProcess(), &birth, &end, &kernel, &user)) return false;
+    e.birth = (uint64_t(birth.dwHighDateTime)<<32) | birth.dwLowDateTime;
+    e.attempt[0] = parts[1]; e.attempt[1] = parts[2];
+    // Server-only ephemeral HTTP authentication. Never put it in argv, the
+    // environment, the public endpoint, the signed profile or a log.
+    if (BCryptGenRandom(nullptr,e.transport,32,BCRYPT_USE_SYSTEM_PREFERRED_RNG) != 0) return false;
+    unsigned any = 0;
+    channel.reserve(64);
+    for (unsigned char b : e.transport) {
+        any |= b;
+        channel += "0123456789abcdef"[b>>4];
+        channel += "0123456789abcdef"[b&15];
+    }
+    if (!any) return false;
+    e.output = h;
+    return e.birth != 0;
+}
+static void selected_device(uint64_t luid) {
+    const Exclusive lock;
+    auto & e = evidence;
+    if (!e.output || !luid || e.luid) { reject(); return; }
+    e.luid = luid;
+}
+static void submitted_at(uint64_t tag, uint64_t tick) {
+    const Exclusive lock;
+    auto & e = evidence;
+    if (!tick || tag != e.phase || !e.luid || !e.output) { reject(); return; }
+    if (!e.submitted) e.submitted = tick;
+}
+static void fenced_on_queue(unsigned mask, uint64_t tag) {
+    const Exclusive lock;
+    auto & e = evidence;
+    if (tag != e.phase || !e.submitted || !mask || (mask & ~3u)) { reject(); return; }
+    if (mask & 1u) e.tb = e.luid;
+    if (mask & 2u) e.nf = e.luid;
+    e.completed = GetTickCount64();
+}
+// Call only after advanced() verified this generation, including CPU veto.
+// One warmup then two preflight responses and six complete measurements.
+// Partial SSE chunks and the public health endpoint cannot publish a record.
+bool publish_evidence(bool warmup) {
+    const Exclusive lock;
+    auto & e = evidence;
+    if (!e.output || warmup != (e.phase == 1) || current() != e.phase ||
+        e.phase > 9 || !e.luid || e.tb != e.luid || e.nf != e.luid ||
+        !e.submitted || e.completed < e.submitted || !advanced(0,0)) return false;
+    uint64_t wire[16] = {
+        0x3130474e59444b56ull, e.attempt[0], e.attempt[1], GetCurrentProcessId(), e.birth,
+        e.phase, e.tb, e.nf, e.submitted, e.completed, GetTickCount64(), cpu_nodes()
+    };
+    static_assert(sizeof wire == 128, "dispatch wire");
+    if (warmup) std::memcpy(wire+12, e.transport, sizeof e.transport);
+    SecureZeroMemory(e.transport, sizeof e.transport);
+    DWORD sent = 0;
+    const DWORD bytes = warmup ? 128u : 96u;
+    const bool ok = WriteFile(e.output,wire,bytes,&sent,nullptr) && sent == bytes;
+    SecureZeroMemory(wire, sizeof wire);
+    if (!ok) return false;
+    ++e.phase;
+    e.tb = e.nf = e.submitted = e.completed = 0;
+    return true;
+}
+}
+namespace donny_packed {
+'@
+Replace-UniqueGuardLine $pre $post
+$pre=@'
+    if (ok) ctx->donny_bound = VkPhysicalDevice(ctx->device->physical_device);
+'@
+$post=@'
+    if (ok) {
+        selected_device(value);
+        ctx->donny_bound = VkPhysicalDevice(ctx->device->physical_device);
+    }
+'@
+Replace-UniqueGuardLine $pre $post
+$pre=@'
+    ctx->p->q->handle->submit(submit_infos, fence);
+    if (ctx->donny_ops) {
+'@
+$post=@'
+    const uint64_t donny_submit = ctx->donny_ops ? GetTickCount64() : 0;
+    ctx->p->q->handle->submit(submit_infos, fence);
+    if (ctx->donny_ops) {
+'@
+Replace-UniqueGuardLine $pre $post
+$pre=@'
+            owner->donny_submitted_at = ctx->donny_recorded_at;
+'@
+$post=@'
+            donny_packed::submitted_at(ctx->donny_recorded_at, donny_submit);
+            owner->donny_submitted_at = ctx->donny_recorded_at;
+'@
+Replace-UniqueGuardLine $pre $post
+$pre=@'
+                donny_packed::complete(ctx->donny_submitted, ctx->donny_submitted_at);
+'@
+$post=@'
+                donny_packed::complete(ctx->donny_submitted, ctx->donny_submitted_at);
+                donny_packed::fenced_on_queue(ctx->donny_submitted, ctx->donny_submitted_at);
+'@
+Replace-UniqueGuardLine $pre $post
+$expected=[Security.Cryptography.SHA256]::HashData($noBom.GetBytes($guardText))
+$readbackPins[$path]=[Convert]::ToHexString($expected)
+[IO.File]::WriteAllText($target,$guardText,$noBom)
+git -C $src add -- $path
+if ($LASTEXITCODE -ne 0) {throw 'Could not stage declared source'}
+$guardPins[$path][1]=(git -C $src hash-object --no-filters -- $path).Trim()
+$path='tools/server/server.cpp'
+$target=Join-Path $src $path
+$guardText=$noBom.GetString([IO.File]::ReadAllBytes($target))
+if ((git -C $src hash-object --no-filters -- $path).Trim() -cne $guardPins[$path][1]) {throw 'Guard preimage'}
+$pre=@'
+bool begin();
+bool advanced(uint64_t, uint64_t);
+'@
+$post=@'
+bool begin();
+bool advanced(uint64_t, uint64_t);
+bool open_evidence(std::string &);
+bool publish_evidence(bool);
+'@
+Replace-UniqueGuardLine $pre $post
+$pre=@'
+    const bool managed = role.is_managed_by_router();
+    const std::string model_name = server_get_model_name(params);
+'@
+$post=@'
+    const bool managed = role.is_managed_by_router();
+    if (managed || !params.api_keys.empty() || params.hostnames.size() != 1 ||
+        *params.hostnames.begin() != "127.0.0.1") return 1;
+    {
+        std::string channel;
+        if (!donny_packed::open_evidence(channel) || channel.size() != 64) return 1;
+        params.api_keys.insert(params.api_keys.end(), std::move(channel));
+    }
+    const std::string model_name = server_get_model_name(params);
+'@
+Replace-UniqueGuardLine $pre $post
+$pre=@'
+    if (params.n_parallel != 1 || !params.warmup || !donny_packed::begin() ||
+        !ctx_server.load_model(params) || !donny_packed::advanced(0, 0)) {
+'@
+$post=@'
+    if (params.n_parallel != 1 || !params.warmup || !donny_packed::begin() ||
+        !ctx_server.load_model(params) || !donny_packed::advanced(0, 0) || !donny_packed::publish_evidence(true)) {
+'@
+Replace-UniqueGuardLine $pre $post
+$expected=[Security.Cryptography.SHA256]::HashData($noBom.GetBytes($guardText))
+$readbackPins[$path]=[Convert]::ToHexString($expected)
+[IO.File]::WriteAllText($target,$guardText,$noBom)
+git -C $src add -- $path
+if ($LASTEXITCODE -ne 0) {throw 'Could not stage declared source'}
+$guardPins[$path][1]=(git -C $src hash-object --no-filters -- $path).Trim()
+$path='tools/server/server-context.cpp'
+$target=Join-Path $src $path
+$guardText=$noBom.GetString([IO.File]::ReadAllBytes($target))
+if ((git -C $src hash-object --no-filters -- $path).Trim() -cne $guardPins[$path][1]) {throw 'Guard preimage'}
+$pre=@'
+void snapshot(uint64_t &, uint64_t &);
+bool advanced(uint64_t, uint64_t);
+'@
+$post=@'
+void snapshot(uint64_t &, uint64_t &);
+bool advanced(uint64_t, uint64_t);
+bool publish_evidence(bool);
+void reject();
+'@
+Replace-UniqueGuardLine $pre $post
+$pre=@'
+        if (!packed_output(slot)) return;
+        auto res = std::make_unique<server_task_result_cmpl_final>();
+'@
+$post=@'
+        if (!packed_output(slot)) return;
+        if (!donny_packed::publish_evidence(false)) {
+            donny_packed::reject();
+            slot.donny_failed = true;
+            send_error(slot, "Missing device receipt", ERROR_TYPE_SERVER);
+            return;
+        }
+        auto res = std::make_unique<server_task_result_cmpl_final>();
+'@
+Replace-UniqueGuardLine $pre $post
+$expected=[Security.Cryptography.SHA256]::HashData($noBom.GetBytes($guardText))
+$readbackPins[$path]=[Convert]::ToHexString($expected)
+[IO.File]::WriteAllText($target,$guardText,$noBom)
+git -C $src add -- $path
+if ($LASTEXITCODE -ne 0) {throw 'Could not stage declared source'}
+$guardPins[$path][1]=(git -C $src hash-object --no-filters -- $path).Trim()
+function Assert-ReceiptTree {
+    foreach ($path in $readbackPins.Keys) {
+        if ((Get-FileHash -LiteralPath (Join-Path $src $path) -Algorithm SHA256).Hash -cne $readbackPins[$path]) {throw 'Receipt tree changed'}
+    }
+    return Assert-GuardTree
+}
+$guardTree=Assert-ReceiptTree
+if ($initialGuardTree -ceq $guardTree -or $readbackPins.Count -ne 4) {throw 'Receipt stage absent'}
+
 Assert-Capacity 5 'before configure'
 $vswhere=Join-Path ([Environment]::GetEnvironmentVariable('ProgramFiles(x86)')) 'Microsoft Visual Studio/Installer/vswhere.exe'
 $vs=(& $vswhere -latest -products '*' -requires Microsoft.VisualStudio.Component.VC.Tools.x86.x64 -property installationPath | Select-Object -First 1)
@@ -275,7 +564,7 @@ $vcOutput -split '\r?\n' | ForEach-Object {
 foreach ($cmd in @('cl.exe','link.exe','dumpbin.exe','cmake','ninja')) { Get-Command $cmd -ErrorAction Stop | Out-Null }
 if (-not $env:WindowsSdkDir -or -not (Test-Path -LiteralPath $env:WindowsSdkDir)) { throw 'Windows SDK absent' }
 New-Item -ItemType Directory -Path $out | Out-Null
-@("upstream=$upstream","port=$port","port_tree=$portTree","header_tree=$headerTree","pre_guard_tree=$patchedTree","patched_tree=$guardTree","guard_sha256=$guardPin","test_header_patch_sha256=d82874d497091a07ed400e7ff1401f0e3e7258f64b3ec897b08ffa139bdc1b5c","test_sentinel_patch_sha256=f464513e850c7c57a1aaa208a735599bc14c98a66909493821b5b2a08ac7ad21","recipe=$env:GITHUB_SHA","run=$env:GITHUB_RUN_ID","image=$env:ImageOS $env:ImageVersion","MSVC=$env:VCToolsVersion","WindowsSDK=$env:WindowsSDKVersion","vcpkgRegistry=$vcpkgCommit","vcpkgExecutableSHA256=$((Get-FileHash -LiteralPath $vcpkgTool).Hash)","vcpkgTool=$vcpkgVersion","glslcSHA256=$((Get-FileHash -LiteralPath $glslc).Hash)","vulkanImportLibSHA256=$((Get-FileHash -LiteralPath $vkLib).Hash)","runnerVulkanLoaderSHA256=$((Get-FileHash -LiteralPath $vkLoader).Hash)") | Set-Content -LiteralPath (Join-Path $out 'provenance.txt') -Encoding utf8
+@("upstream=$upstream","port=$port","port_tree=$portTree","header_tree=$headerTree","pre_guard_tree=$patchedTree","pre_receipt_tree=$initialGuardTree","dispatch_format=VKDYNG01","patched_tree=$guardTree","guard_sha256=$guardPin","test_header_patch_sha256=d82874d497091a07ed400e7ff1401f0e3e7258f64b3ec897b08ffa139bdc1b5c","test_sentinel_patch_sha256=f464513e850c7c57a1aaa208a735599bc14c98a66909493821b5b2a08ac7ad21","recipe=$env:GITHUB_SHA","run=$env:GITHUB_RUN_ID","image=$env:ImageOS $env:ImageVersion","MSVC=$env:VCToolsVersion","WindowsSDK=$env:WindowsSDKVersion","vcpkgRegistry=$vcpkgCommit","vcpkgExecutableSHA256=$((Get-FileHash -LiteralPath $vcpkgTool).Hash)","vcpkgTool=$vcpkgVersion","glslcSHA256=$((Get-FileHash -LiteralPath $glslc).Hash)","vulkanImportLibSHA256=$((Get-FileHash -LiteralPath $vkLib).Hash)","runnerVulkanLoaderSHA256=$((Get-FileHash -LiteralPath $vkLoader).Hash)") | Set-Content -LiteralPath (Join-Path $out 'provenance.txt') -Encoding utf8
 $vcpkgPlan | Set-Content -LiteralPath (Join-Path $out 'vcpkg-plan.txt') -Encoding utf8
 $vcpkgList | Set-Content -LiteralPath (Join-Path $out 'vcpkg-versions.txt') -Encoding utf8
 cmake --version | Add-Content -LiteralPath (Join-Path $out 'provenance.txt')
@@ -300,7 +589,7 @@ foreach ($rate in 4..8) {
     if ($rateMatches.Count -ne 1) { throw "Missing or duplicate positive packed CPU smoke result for rate $rate" }
 }
 if (@($smokeLines|Where-Object { $_ -cmatch '^\s*5/5 tests passed\s*$' }).Count -ne 1) { throw 'Missing exact 5/5 packed CPU smoke summary' }
-$finalTree=Assert-GuardTree
+$finalTree=Assert-ReceiptTree
 if ($finalTree -cne $guardTree) { throw 'Patched tree changed during build' }
 @("post_build_tree=$finalTree",'guard_delta_paths=5','pre_guard_paths=43','pre_guard_path_list_sha256=c0c67020994d2ba3601ae1fbc4a82e4d0295feb3a6964b8cf70f2b98949cab7c') | Add-Content -LiteralPath (Join-Path $out 'provenance.txt')
 $deps=@(dumpbin /DEPENDENTS $server)
